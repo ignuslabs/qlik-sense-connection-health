@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   const elementId = 'qlik-connection-health';
-  const route = location.pathname.match(/^(.*?)\/(?:hub|qmc|sense)(?=\/|$)/i);
+  const route = location.pathname.match(/^(.*?)\/(?:hub|qmc|sense|dataloadeditor)(?=\/|$)/i);
   if (location.protocol !== 'https:' || !route) return;
   const proxyBase = location.origin + route[1];
   const existing = document.getElementById(elementId);
@@ -140,7 +140,9 @@
   }
 
   async function openEngine(appId, signal) {
-    const url = new URL(proxyBase + '/app/' + appId);
+    const temporary = !appId;
+    const target = temporary ? 'engineData/identity/' + crypto.randomUUID() : appId;
+    const url = new URL(proxyBase + '/app/' + target);
     url.protocol = 'wss:';
     const socket = new WebSocket(url);
     let sequence = 0;
@@ -158,23 +160,65 @@
     let stage = 'WebSocket handshake';
     try {
       await waitForSocket(socket, 'open', signal, () => true);
-      stage = 'OpenDoc';
-      const handle = await openMonitoringApp(call, appId, signal);
+      let handle;
+      if (temporary) {
+        stage = 'CreateSessionApp';
+        const created = await call(-1, stage, {});
+        const sessionId = created.qSessionAppId || created.qReturn?.qGenericId;
+        if (typeof sessionId !== 'string' || !/^SessionApp_.+/i.test(sessionId) ||
+            created.qReturn?.qType !== 'Doc') {
+          throw new CheckError('Qlik did not identify a newly created temporary app.');
+        }
+        handle = documentHandle(created);
+      } else {
+        stage = 'OpenDoc';
+        handle = await openMonitoringApp(call, appId, signal);
+      }
       stage = 'GetConnections';
       const {qConnections} = await call(handle, stage, {});
       if (!Array.isArray(qConnections)) throw new CheckError('Missing Engine connection list.');
       const byId = new Map();
-      const names = new Map();
+      const byName = new Map();
       for (const item of qConnections) {
         const name = String(item.qName || '').toLowerCase();
-        names.set(name, (names.get(name) || 0) + 1);
+        const connection = {id: item.qId, name: item.qName, type: item.qType,
+          restMethod: isRest(item.qType) ? restMethod(item.qConnectionString) : ''};
+        // A null entry records an ambiguous name, including duplicates without IDs.
+        byName.set(name, byName.has(name) ? null : connection);
         if (!item.qId) continue;
         const key = idKey(item.qId);
         if (byId.has(key)) throw new CheckError('Duplicate Engine connection ID.');
-        byId.set(key, {id: item.qId, name: item.qName, type: item.qType,
-          restMethod: isRest(item.qType) ? restMethod(item.qConnectionString) : ''});
+        byId.set(key, connection);
       }
-      return {byId, names, call: (method, params) => call(handle, method, params), close: () => socket.close()};
+      const engine = {byId, byName, call: (method, params) => call(handle, method, params), close: () => socket.close()};
+      if (temporary) {
+        // Only the handle returned by CreateSessionApp may receive SetScript or DoReload.
+        async function reload() {
+          try {
+            const {qReturn} = await engine.call('DoReload', {qMode: 1, qPartial: false, qDebug: false});
+            return qReturn;
+          } catch (error) {
+            if ((signal.aborted || error.name === 'TimeoutError') && socket.readyState === WebSocket.OPEN) {
+              socket.send(JSON.stringify({jsonrpc: '2.0', id: ++sequence, handle: -1, method: 'CancelReload', params: {}}));
+            }
+            throw error;
+          }
+        }
+        stage = 'Session app control reload';
+        await engine.call('SetScript', {qScript: 'SET ErrorMode=2;'});
+        if (await reload() !== true) throw new CheckError('The control reload did not succeed. No connection was tested.');
+        engine.connect = async name => {
+          const literal = name.replaceAll("'", "''");
+          try {
+            await engine.call('SetScript', {qScript: "SET ErrorMode=2;\nLIB CONNECT TO '" + literal + "';"});
+          } catch (error) {
+            error.stage = 'SetScript';
+            throw error;
+          }
+          return reload();
+        };
+      }
+      return engine;
     } catch (error) {
       socket.close();
       error.stage = stage;
@@ -230,6 +274,9 @@
       hint = 'Qlik could not find the app. Use the GUID immediately after /sense/app/ on this site.';
     } else if (stage === 'OpenDoc' && [5, 403, 4000].includes(code)) {
       hint = 'Qlik denied access. Open the monitoring app from the Hub with the same account to verify access.';
+    } else if (['CreateSessionApp', 'Session app control reload', 'SetScript'].includes(stage)) {
+      hint = error instanceof CheckError && !(error instanceof QixError) ? error.message :
+        'Check that this account can create a temporary Engine app, set its script and reload it.';
     } else if (stage === 'GetConnections' && [5, 403, 4000].includes(code)) {
       hint = 'Verify the signed-in account has reload permission on the monitoring app.';
     } else if (error.name === 'TimeoutError') {
@@ -274,22 +321,36 @@
   }
 
   async function probe(engine, item, method, profile, nativeRest) {
-    const match = engine.byId.get(idKey(item.engineId)) || engine.byId.get(idKey(item.id));
-    if (!match) return outcome('NO_ENGINE_MATCH', 'No matching Engine connection ID for this app and user. The selected probe was not sent.');
+    const connectOnly = method === 'LIB CONNECT TO';
+    const nameMatch = engine.byName.get(item.name.toLowerCase());
+    if (connectOnly && nameMatch === null) return outcome('CONTEXT_MISMATCH', 'Multiple Engine connections share this saved name.');
+    const match = engine.byId.get(idKey(item.engineId)) || engine.byId.get(idKey(item.id)) || (connectOnly && nameMatch);
+    if (!match) return outcome('NO_ENGINE_MATCH', connectOnly
+      ? 'No matching saved connection is visible to the temporary app. LIB CONNECT TO was not sent.'
+      : 'No matching Engine connection ID for this app and user. The selected probe was not sent.');
     const custom = method === 'SendGenericCommandToCustomConnector';
     if (String(match.type).toLowerCase() !== item.type.toLowerCase() ||
         (profile && profile.provider.toLowerCase() !== item.type.toLowerCase()) ||
-        (custom && (!match.name || match.name !== item.name ||
-          engine.names.get(item.name.toLowerCase()) !== 1))) {
+        ((connectOnly || custom) && (!match.name || match.name !== item.name || nameMatch !== match))) {
       return outcome('CONTEXT_MISMATCH', 'Check the repository, Engine and profile mapping.');
     }
-    if (nativeRest) {
+    if (nativeRest || (connectOnly && isRest(item.type))) {
       const methods = [item.restMethod, match.restMethod].filter(Boolean);
       if (!methods.length || !methods.every(saved => saved === 'GET')) {
         return outcome('REST_SKIPPED', methods.includes('POST') ? 'The saved method is POST. No REST request was sent.'
           : 'Could not verify a saved GET method. No REST request was sent.');
       }
       if (profile?.parameters.length) return outcome('REST_SKIPPED', 'This profile supplies custom parameters. Use the standard check for an individually verified profile.');
+    }
+    if (connectOnly) {
+      // Qlik expands $(...) even inside quotes. Only embed a single literal saved name.
+      if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]|\$\(/u.test(match.name)) {
+        return outcome('CONNECT_SKIPPED', 'The saved name contains a script expansion or a control character.');
+      }
+      const ok = await engine.connect(match.name);
+      if (typeof ok !== 'boolean') return outcome('UNEXPECTED_REPLY', 'DoReload did not return a boolean result.');
+      return ok ? outcome('CONNECT_OK', 'Qlik completed LIB CONNECT TO for this saved name.')
+        : outcome('CONNECT_FAILED', 'The temporary app passed its control reload, then the LIB CONNECT TO reload failed.');
     }
     if (custom) {
       const {qResult} = await engine.call(method, {
@@ -318,6 +379,16 @@
   async function checkConnections(inventory, appId, profiles, restMode, signal, onRow) {
     let engine;
     let blocked;
+    const connectOnly = restMode === 'connect';
+    const duplicateNames = new Set();
+    if (connectOnly) {
+      const names = new Set();
+      for (const item of inventory) {
+        const key = item.name.toLowerCase();
+        if (names.has(key)) duplicateNames.add(key);
+        names.add(key);
+      }
+    }
     try {
       for (const item of inventory) {
         signal.throwIfAborted();
@@ -326,11 +397,15 @@
           Name: item.name, Type: item.type, Owner: item.owner, Probe: '', ElapsedMs: ''
         };
         let state = outcome('INVENTORY_ONLY', '');
-        if (appId) {
-          const nativeRest = restMode !== 'profiles' && isRest(item.type);
-          const profile = profiles.get(idKey(item.id)) || (nativeRest ? profiles.get('rest-get') : undefined);
-          row.Probe = methodFor(item, profile, nativeRest);
-          if (nativeRest && item.restMethod === 'POST') {
+        if (appId || connectOnly) {
+          const nativeRest = (restMode === 'only' || restMode === 'include') && isRest(item.type);
+          const profile = connectOnly ? undefined : profiles.get(idKey(item.id)) || (nativeRest ? profiles.get('rest-get') : undefined);
+          row.Probe = connectOnly ? 'LIB CONNECT TO' : methodFor(item, profile, nativeRest);
+          if (connectOnly && ['folder', 'internet', 'webfile'].includes(item.type.toLowerCase())) {
+            state = outcome('CONNECT_SKIPPED', 'Folder and web-file sources use lib:// paths. A saved-name connect does not test them.');
+          } else if (connectOnly && duplicateNames.has(item.name.toLowerCase())) {
+            state = outcome('CONTEXT_MISMATCH', 'Multiple repository connections share this name.');
+          } else if ((nativeRest || connectOnly) && item.restMethod === 'POST') {
             state = outcome('REST_SKIPPED', 'The saved method is POST. No REST request was sent.');
           } else if (!row.Probe) {
             let detail = 'Requires a connector-specific check.';
@@ -342,7 +417,7 @@
             state = outcome('NEEDS_PROBE', detail);
           } else {
             if (!engine && !blocked) {
-              try { engine = await openEngine(appId, signal); } catch (error) {
+              try { engine = await openEngine(connectOnly ? '' : appId, signal); } catch (error) {
                 signal.throwIfAborted();
                 blocked = contextFailure(error);
               }
@@ -352,7 +427,9 @@
               const start = performance.now();
               try { state = await probe(engine, item, row.Probe, profile, nativeRest); } catch (error) {
                 signal.throwIfAborted();
-                if (error instanceof QixError) {
+                if (error.stage === 'SetScript' && error instanceof QixError) {
+                  blocked = state = contextFailure(error);
+                } else if (error instanceof QixError) {
                   state = [5, 401, 403, 3000, 4000].includes(error.code)
                     ? outcome('ACCESS_DENIED', 'Access denied during the probe.', error.code)
                     : outcome('PROBE_ERROR', ({
@@ -406,19 +483,29 @@
   app.type = 'text';
   app.placeholder = 'App GUID for active checks';
   app.autocomplete = 'off';
-  const currentApp = location.pathname.match(/\/sense\/app\/([^/]+)/i)?.[1];
+  const currentApp = location.pathname.match(/\/(?:sense|dataloadeditor)\/app\/([^/]+)/i)?.[1];
   if (guid.test(currentApp)) app.value = currentApp;
   const scope = add(add(dialog, 'label', 'Probe scope'), 'select');
   add(scope, 'option', 'Standard checks and profiles').value = 'profiles';
   add(scope, 'option', 'REST GETs only').value = 'only';
   add(scope, 'option', 'Standard checks and REST GETs').value = 'include';
+  add(scope, 'option', 'LIB CONNECT only').value = 'connect';
+  const connectHint = add(dialog, 'p', 'Tests each saved name in a temporary Qlik app. CONNECT_OK means the connection opened. Endpoint data is checked by a read.');
+  connectHint.hidden = true;
   const options = add(dialog, 'details');
-  add(options, 'summary', 'Filter and connector profiles');
+  const optionsTitle = add(options, 'summary', 'Filter and connector profiles');
   const filter = add(add(options, 'label', 'Connection name contains'), 'input');
   filter.type = 'text';
   const profileFile = add(add(options, 'label', 'Connector profiles (JSON)'), 'input');
   profileFile.type = 'file';
   profileFile.accept = '.json,application/json';
+  scope.onchange = () => {
+    const connectOnly = scope.value === 'connect';
+    app.parentElement.hidden = connectOnly;
+    profileFile.parentElement.hidden = connectOnly;
+    connectHint.hidden = !connectOnly;
+    optionsTitle.textContent = connectOnly ? 'Filter connections' : 'Filter and connector profiles';
+  };
   const actions = add(dialog, 'div');
   actions.className = 'qh-actions';
   const live = add(actions, 'button', 'Check connections');
@@ -439,7 +526,7 @@
   async function run(active) {
     if (controller) return;
     const appId = app.value.trim();
-    if (active && !guid.test(appId)) { status.textContent = 'Enter the monitoring app GUID, or choose Inventory only.'; app.focus(); return; }
+    if (active && scope.value !== 'connect' && !guid.test(appId)) { status.textContent = 'Enter the monitoring app GUID, or choose Inventory only.'; app.focus(); return; }
     controller = new AbortController();
     const {signal} = controller;
     rows = [];
@@ -448,9 +535,9 @@
     cancel.hidden = false;
     status.textContent = 'Reading the QRS inventory…';
     try {
-      const profiles = await readProfiles(active && profileFile.files[0]);
-      const contains = filter.value.trim().toLowerCase();
       const restMode = active ? scope.value : 'profiles';
+      const profiles = await readProfiles(active && restMode !== 'connect' && profileFile.files[0]);
+      const contains = filter.value.trim().toLowerCase();
       const items = (await fetchInventory(signal)).filter(item => item.name.toLowerCase().includes(contains) &&
         (restMode !== 'only' || isRest(item.type)));
       if (!items.length && restMode === 'only') throw new CheckError('No saved Qlik REST connections matched this name filter.');
@@ -470,7 +557,7 @@
       }
       for (const [name, group] of groups) {
         const line = add(summary, 'li', name + ' · ' + group.length);
-        if (['CONTEXT_ERROR', 'PROBE_ERROR', 'REST_SKIPPED', 'REST_UNCONFIRMED'].includes(name)) {
+        if (['CONTEXT_ERROR', 'PROBE_ERROR', 'REST_SKIPPED', 'REST_UNCONFIRMED', 'CONNECT_FAILED', 'CONNECT_SKIPPED'].includes(name)) {
           const details = new Set(group.map(row => name === 'PROBE_ERROR' && row.QixCode !== ''
             ? 'QIX ' + row.QixCode + ' · ' + row.Detail : row.Detail));
           for (const detail of details) add(line, 'div', detail);

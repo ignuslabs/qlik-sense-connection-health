@@ -63,6 +63,27 @@ Direct mode uses a Qlik client certificate with its private key, a trusted serve
 
 `GET /qrs/about/api/description` lists the QRS routes available on your installed build. Two other calls answer narrower questions. `GET /engine/healthcheck/` reports the Engine service's status and resource usage. `Global.IsValidConnectionString` validates a supplied connection definition. [Installed QRS routes](https://help.qlik.com/en-US/sense-developer/November2026/Subsystems/RepositoryServiceAPI/Content/Sense_RepositoryServiceAPI/RepositoryServiceAPI-About-Get-Description.htm) · [Engine health](https://help.qlik.com/en-US/sense-developer/November2026/Subsystems/EngineAPI/Content/Sense_EngineAPI/GettingSystemInformation/HealthCheckStatus.htm) · [Connection string validation](https://help.qlik.com/en-US/sense-developer/November2026/Subsystems/EngineJSONAPI/Content/service-global-isvalidconnectionstring.htm)
 
+## Test LIB CONNECT TO in Chrome
+
+Open the checker from your signed-in Hub, QMC, app, or Data load editor. Select **LIB CONNECT only**. Filter to one known connection, click **Check connections**, then use **Download CSV**. Clear the filter for a bulk run. The CSV records the Qlik proxy route, connection ID, name, status and elapsed time for each row.
+
+The checker opens a separate Engine WebSocket on the same virtual proxy with a unique session identity. It calls `Global.CreateSessionApp`, lists the connections visible to the temporary app, and runs a control reload with no connection statement. For each eligible name it sets the temporary app's script to `SET ErrorMode=2;` followed by one quoted `LIB CONNECT TO` statement and calls `DoReload` with abort-on-error. The operations run sequentially. The checker closes its dedicated socket after the run. Qlik discards the temporary app when the session ends. Your signed-in account needs permission to create a session app, set its script, reload it and use the intended saved connections. [Temporary apps in Qlik Sense on Windows](https://help.qlik.com/en-US/sense-developer/May2025/Subsystems/EngineJSONAPI/Content/service-global-createsessionapp.htm) · [Engine reload result](https://help.qlik.com/en-US/sense-developer/May2025/Subsystems/EngineJSONAPI/Content/service-doc-doreload.htm) · [LIB CONNECT TO](https://help.qlik.com/en-US/sense/May2025/Subsystems/Hub/Content/Sense_Hub/Scripting/ScriptRegularStatements/CONNECT.htm)
+
+| CSV status | Interpretation |
+| --- | --- |
+| `CONNECT_OK` | The Engine completed the saved-name connect. Providers determine when they authenticate or contact the source. Use a read through the same connection to confirm an HTTP response or access to data. |
+| `CONNECT_FAILED` | The control reload passed and Qlik returned false on the connect-only reload. Check visibility, the saved configuration and the Engine logs for that time. |
+| `CONNECT_SKIPPED` / `REST_SKIPPED` | Folder and web-file sources use `lib://` paths. The checker skips names containing script expansions or control characters. REST connections require a confirmed saved GET, as a provider can contact its target while opening. |
+| `NO_ENGINE_MATCH` / `CONTEXT_MISMATCH` | The checker could not resolve one visible connection of the expected name and type. Exact, unique names can match even when QRS and Engine IDs differ. |
+| `CONTEXT_ERROR` / `TIMEOUT` | Session setup, script setup, or the time limit prevented a verdict. The Detail column identifies the stage when available. |
+
+For a manual comparison, run the following as the only script in a blank test app, replacing the example name. **Finished successfully** confirms that the connection statement completed in that app.
+
+```qlik
+SET ErrorMode=2;
+LIB CONNECT TO 'Example saved connection';
+```
+
 ## REST, SaaS and custom connectors
 
 The default **Standard checks and profiles** scope reports `NEEDS_PROBE` for an unconfigured provider, a web-file connection, or the app-specific `AttachedFiles` connection. For each custom connector, confirm the installed version's method, nonsecret parameters and success reply on a known-good and a known-failing connection.

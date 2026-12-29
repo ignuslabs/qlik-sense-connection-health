@@ -23,6 +23,7 @@ param(
     [switch] $InventoryOnly,
     [string] $NameLike = '*',
     [string] $ProfilePath,
+    [ValidateSet('ProfilesOnly','IncludeGet','GetOnly')] [string] $RestMode = 'ProfilesOnly',
     [ValidateRange(1,600)] [int] $TimeoutSec = 30,
     [string] $OutCsv = ('qlik-connections-{0}.csv' -f [datetime]::UtcNow.ToString('yyyyMMdd-HHmmssfff'))
 )
@@ -51,6 +52,35 @@ function Set-ProxySessionCookie {
         if ($pointer -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
         if ($secret) { $secret.Dispose() }
     }
+}
+
+function Get-RestMethod([string] $Definition) {
+    if ([string]::IsNullOrWhiteSpace($Definition)) { return '' }
+    $body = $Definition.Trim()
+    if ($body -match '^CUSTOM\b') {
+        if ($body -notmatch '^CUSTOM\s+CONNECT\s+TO\s+(?:"([\s\S]*)"|''([\s\S]*)''|\[([\s\S]*)\])\s*;?$') { return 'UNKNOWN' }
+        $body = ([string]($Matches[1] ?? $Matches[2] ?? $Matches[3])).Trim()
+    }
+    # A quoted value may contain its own semicolons. Only top-level method keys count.
+    $pair = [regex]'\G\s*([a-zA-Z][a-zA-Z0-9_. -]*?)\s*=\s*(?:"((?:[^"]|"")*)"|''((?:[^'']|'''')*)''|\{((?:[^}]|}})*)\}|([^;''"\r\n{}]*))\s*(?:;|$)'
+    $method = ''
+    $offset = 0
+    while ($offset -lt $body.Length) {
+        $field = $pair.Match($body,$offset)
+        if (!$field.Success) { return 'UNKNOWN' }
+        $offset += $field.Length
+        $key = $field.Groups[1].Value
+        if ($key -notin 'provider','method','queryHeaders') { continue }
+        $value = ($field.Groups[2..5] | Where-Object Success | Select-Object -First 1).Value.Trim()
+        if ($key -eq 'provider' -and $value -notin 'QvRestConnector','QvRestConnector.exe') { return 'UNKNOWN' }
+        if ($key -eq 'queryHeaders' -and $value -match 'x-http-method|x-method-override') { return 'UNKNOWN' }
+        if ($key -eq 'method') {
+            if ($method -or $value -notin 'GET','POST') { return 'UNKNOWN' }
+            $method = $value.ToUpperInvariant()
+        }
+    }
+    if (!$method) { return 'UNKNOWN' }
+    return $method
 }
 
 function Get-Inventory {
@@ -104,6 +134,8 @@ function Get-Inventory {
     foreach ($item in $items) {
         if (!$item.id -or !$item.name -or !$item.type) { throw 'QRS returned an incomplete connection record.' }
         if ($item.name -notlike $NameLike) { continue }
+        $isRest = $item.type -in 'QvRestConnector','QvRestConnector.exe'
+        if (!$InventoryOnly -and $RestMode -eq 'GetOnly' -and !$isRest) { continue }
         $owner = if ($item.owner.userId) { '{0}\{1}' -f $item.owner.userDirectory, $item.owner.userId }
         [pscustomobject]@{
             Id = [guid]::Parse($item.id).ToString()
@@ -111,6 +143,7 @@ function Get-Inventory {
             Name = [string]$item.name
             Type = [string]$item.type
             Owner = [string]$owner
+            RestMethod = if ($isRest -and !$InventoryOnly -and $RestMode -ne 'ProfilesOnly') { Get-RestMethod $item.connectionstring }
         }
     }
 }
@@ -123,7 +156,14 @@ function Read-Profiles {
     } catch { throw 'Could not read the connector profile JSON file.' }
     if ($entries -isnot [array]) { throw 'The connector profile file must contain a JSON array.' }
     foreach ($entry in $entries) {
-        $key = [guid]::Parse($entry.connectionId).ToString()
+        if ($entry -isnot [Collections.IDictionary]) { throw 'Expected a connector profile object.' }
+        if ($entry.Contains('scope')) {
+            if ($entry.scope -cne 'rest-get' -or $entry.Contains('connectionId') -or
+                $entry.provider -notin 'QvRestConnector','QvRestConnector.exe' -or $entry.parameters.Count) {
+                throw 'A shared REST GET rule requires scope rest-get, a REST provider, empty parameters and no connectionId.'
+            }
+            $key = 'rest-get'
+        } else { $key = [guid]::Parse($entry.connectionId).ToString() }
         if ($profiles.ContainsKey($key)) { throw "Duplicate connector profile for $key." }
         if (!$entry.provider -or $entry.parameters -isnot [array] -or !$entry.Contains('successValue')) {
             throw "Profile $key requires provider, parameters and successValue."
@@ -231,11 +271,16 @@ function Open-EngineContext([uri] $Address) {
         $visible = Invoke-Qix $context $context.Handle 'GetConnections' @{}
         if ($visible.qConnections -isnot [array]) { throw [IO.InvalidDataException]::new('Missing Engine connection list.') }
         foreach ($entry in $visible.qConnections) {
+            if ($entry.qName) { $context.NameCounts[$entry.qName]++ }
             if (!$entry.qId) { continue }
             $key = ([string]$entry.qId).Trim('{}')
             if ($context.ById.ContainsKey($key)) { throw [IO.InvalidDataException]::new('Duplicate Engine connection ID.') }
-            $context.ById[$key] = @{ Id = $entry.qId; Name = $entry.qName; Type = $entry.qType }
-            if ($entry.qName) { $context.NameCounts[$entry.qName]++ }
+            $context.ById[$key] = @{
+                Id = $entry.qId; Name = $entry.qName; Type = $entry.qType
+                RestMethod = if ($RestMode -ne 'ProfilesOnly' -and $entry.qType -in 'QvRestConnector','QvRestConnector.exe') {
+                    Get-RestMethod $entry.qConnectionString
+                }
+            }
         }
         return $context
     } catch {
@@ -245,8 +290,8 @@ function Open-EngineContext([uri] $Address) {
     } finally { $deadline.Dispose() }
 }
 
-function Get-ProbeMethod($Connection, $Profile) {
-    if ($Profile) { return 'SendGenericCommandToCustomConnector' }
+function Get-ProbeMethod($Connection, $Profile, [bool] $NativeRest) {
+    if ($Profile -or $NativeRest) { return 'SendGenericCommandToCustomConnector' }
     if ($Connection.Type -eq 'folder' -and $Connection.Name -ne 'AttachedFiles') { return 'GetFolderItemsForConnection' }
     if ($Connection.Type -in 'ODBC','OLEDB','QvOdbcConnectorPackage.exe') { return 'GetDatabases' }
     return ''
@@ -263,19 +308,50 @@ function Test-ConnectorResult($Result, $Profile) {
     return $actual -ceq $expected
 }
 
+function Get-NativeRestVerdict($Raw) {
+    if ($Raw -isnot [string]) { return $null }
+    if ($Raw -cmatch '^\s*(true|false)\s*$') { return $Matches[1] -ceq 'true' }
+    if ($Raw -cmatch '^\s*\{\s*"(?:success|qSuccess)"\s*:\s*(true|false)\s*\}\s*$') {
+        return $Matches[1] -ceq 'true'
+    }
+    return $null
+}
+
+function Get-RestReplyHint($Raw) {
+    if ($Raw -isnot [string] -or $Raw.Length -gt 4096) { return '' }
+    $statusWord = '^(ok|success|successful|failed|failure|error|connected|disconnected|true|false|qvx_ok|qvx_connect_error)$'
+    if ($Raw -match $statusWord) { return ' Observed the text ' + (ConvertTo-Json $Raw -Compress) + '.' }
+    try { $body = ConvertFrom-Json -InputObject $Raw -AsHashtable -NoEnumerate } catch { return '' }
+    if ($body -isnot [Collections.IDictionary]) { return '' }
+    $indicators = foreach ($key in 'success','qSuccess','status','qStatus','qMessage','result','qResult') {
+        $value = $body[$key]
+        if ($value -is [bool] -or ($value -is [string] -and $value -match $statusWord)) {
+            $key + '=' + (ConvertTo-Json -InputObject $value -Compress)
+        }
+    }
+    if ($indicators) { return ' Observed ' + ($indicators -join ', ') + '.' }
+    return ''
+}
+
 function Test-OneConnection($Connection, $Route) {
+    $nativeRest = $RestMode -ne 'ProfilesOnly' -and $Connection.Type -in 'QvRestConnector','QvRestConnector.exe'
     $profile = $profiles[$Connection.Id]
+    if ($nativeRest -and !$profile) { $profile = $profiles['rest-get'] }
     $row = [pscustomobject][ordered]@{
         CheckedUtc = [datetime]::UtcNow.ToString('o'); Target = $Route.Label
         ConnectionId = $Connection.Id; Name = $Connection.Name; Type = $Connection.Type; Owner = $Connection.Owner
         Probe = ''; Status = ''; ElapsedMs = $null; QixCode = $null; Detail = ''
     }
     if ($InventoryOnly) { $row.Status = 'INVENTORY_ONLY'; return $row }
-    $row.Probe = Get-ProbeMethod $Connection $profile
+    $row.Probe = Get-ProbeMethod $Connection $profile $nativeRest
+    if ($nativeRest -and $Connection.RestMethod -eq 'POST') {
+        $row.Status = 'REST_SKIPPED'; $row.Detail = 'The saved method is POST. No REST request was sent.'
+        return $row
+    }
     if (!$row.Probe) {
         $row.Status = 'NEEDS_PROBE'
         $row.Detail = if ($Connection.Type -in 'QvRestConnector','QvRestConnector.exe') {
-            'REST Test Connection requires a profile for this saved connection. Verify one read-only GET in the Data load editor.'
+            'Use -RestMode GetOnly to test saved REST GET connections.'
         } elseif ($Connection.Name -eq 'AttachedFiles' -and $Connection.Type -eq 'folder') {
             'Attachment access depends on the consuming app.'
         } else { 'Configure a connector-specific read-only check.' }
@@ -309,22 +385,49 @@ function Test-OneConnection($Connection, $Route) {
     $entry = $context.ById[$Connection.EngineId.Trim('{}')]
     if (!$entry) { $entry = $context.ById[$Connection.Id] }
     if (!$entry) {
-        $row.Status = 'NO_ENGINE_MATCH'; $row.Detail = 'No matching ID in GetConnections for this app and identity.'
+        $row.Status = 'NO_ENGINE_MATCH'; $row.Detail = 'No matching Engine connection ID for this app and user. The selected probe was not sent.'
         return $row
     }
-    if ($entry.Type -ne $Connection.Type -or ($profile -and ($profile.provider -ne $entry.Type -or $entry.Name -cne $Connection.Name -or $context.NameCounts[$Connection.Name] -ne 1))) {
+    $custom = $row.Probe -eq 'SendGenericCommandToCustomConnector'
+    if ($entry.Type -ne $Connection.Type -or ($profile -and $profile.provider -ne $entry.Type) -or
+        ($custom -and (!$entry.Name -or $entry.Name -cne $Connection.Name -or $context.NameCounts[$Connection.Name] -ne 1))) {
         $row.Status = 'CONTEXT_MISMATCH'; $row.Detail = 'Repository, Engine or connector profile metadata differs. Refresh the inventory and check the mapping.'
         return $row
     }
+    if ($nativeRest) {
+        $methods = @(@($Connection.RestMethod,$entry.RestMethod) | Where-Object { $_ })
+        if (!$methods.Count -or @($methods -ne 'GET').Count) {
+            $row.Status = 'REST_SKIPPED'
+            $row.Detail = if ('POST' -in $methods) { 'The saved method is POST. No REST request was sent.' }
+                else { 'Could not verify a saved GET method. No REST request was sent.' }
+            return $row
+        }
+        if ($profile.parameters.Count) {
+            $row.Status = 'REST_SKIPPED'; $row.Detail = 'This profile supplies custom parameters. Use ProfilesOnly for an individually verified profile.'
+            return $row
+        }
+    }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     try {
-        if ($profile) {
+        if ($custom) {
             $arguments = @{
                 qProvider = $entry.Type; qCommand = 'JsonRequest'; qMethod = 'testConnection'
-                qParameters = $profile.parameters; qAppendConnection = $entry.Name
+                qParameters = $profile.parameters ?? @()
+                qAppendConnection = $entry.Name
             }
             $result = Invoke-Qix $context $context.Handle $row.Probe $arguments
-            if (Test-ConnectorResult $result $profile) {
+            if (!$profile) {
+                $verdict = Get-NativeRestVerdict $result.qResult
+                if ($null -eq $verdict) {
+                    $row.Status = 'REST_UNCONFIRMED'
+                    $row.Detail = 'REST testConnection replied without a recognized boolean verdict.' + (Get-RestReplyHint $result.qResult) +
+                        ' Compare the reply from a known-good GET with a known failure and configure a shared REST GET response profile.'
+                } elseif ($verdict) {
+                    $row.Status = 'CONNECTOR_OK'; $row.Detail = 'REST testConnection returned an explicit true verdict.'
+                } else {
+                    $row.Status = 'PROBE_ERROR'; $row.Detail = 'REST testConnection returned an explicit false verdict.'
+                }
+            } elseif (Test-ConnectorResult $result $profile) {
                 $row.Status = 'CONNECTOR_OK'; $row.Detail = 'Connector returned the configured success value.'
             } else {
                 $row.Status = 'CHECK_NOT_CONFIRMED'; $row.Detail = 'Connector response did not match the configured success value.'
@@ -352,6 +455,8 @@ function Test-OneConnection($Connection, $Route) {
             $row.Status = 'PROBE_ERROR'; $row.Detail = 'Engine or provider rejected the probe. Check the Engine and connector logs at this time.'
             if ($row.QixCode -in 5,401,403,3000,4000) { $row.Status = 'ACCESS_DENIED'; $row.Detail = 'Access denied during the probe. Check the Qlik and source identities.' }
             if ($row.QixCode -eq 2005) { $row.Detail = 'Qlik reports missing connection credentials.' }
+            if ($row.QixCode -eq 4) { $row.Detail = 'Qlik reports an invalid path. For a folder, check the saved path from the Engine node.' }
+            if ($row.QixCode -eq 1008) { $row.Detail = 'Qlik failed to connect to the app during this probe. Retry this connection alone and check the Engine log at the CSV time.' }
         } else {
             $row.Status = 'SESSION_ERROR'; $row.Detail = 'The Engine exchange failed. The next probe opens a new session.'
             if ($cause -is [TimeoutException] -or $cause -is [OperationCanceledException]) { $row.Status = 'TIMEOUT'; $row.Detail = 'The probe exceeded the client deadline.' }
@@ -406,6 +511,7 @@ try {
     if ($InventoryOnly) { $targets = @(@{ Label = "repository $qrsBase"; Context = $null }) }
     $profiles = Read-Profiles
     $inventory = @(Get-Inventory | Sort-Object Name,Id)
+    if (!$inventory.Count -and !$InventoryOnly -and $RestMode -eq 'GetOnly') { throw 'No visible Qlik REST connections matched -NameLike.' }
     if (!$inventory.Count) { throw 'No visible QRS connections matched. Check the identity, security rules and -NameLike.' }
     $rows = [Collections.Generic.List[object]]::new()
     foreach ($route in $targets) {

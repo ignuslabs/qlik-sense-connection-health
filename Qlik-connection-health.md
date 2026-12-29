@@ -65,9 +65,31 @@ Direct mode uses a Qlik client certificate with its private key, a trusted serve
 
 ## REST, SaaS and custom connectors
 
-The default sweep reports `NEEDS_PROBE` for an unconfigured provider, a web-file connection, or the app-specific `AttachedFiles` connection. For a custom connector, confirm the installed version's **Test connection** method, its nonsecret parameters, and its success reply on a known-good and a known-failing test connection. Check the configured operation before enabling it across the site. A saved REST connection can issue an HTTP POST. [REST connector configuration and test behavior](https://help.qlik.com/en-US/connectors/Subsystems/REST_connector_help/Content/Connectors_REST/Create-REST-connection/Create-REST-connection.htm)
+The default **Standard checks and profiles** scope reports `NEEDS_PROBE` for an unconfigured provider, a web-file connection, or the app-specific `AttachedFiles` connection. For each custom connector, confirm the installed version's method, nonsecret parameters and success reply on a known-good and a known-failing connection.
+
+### Test saved REST GETs
+
+1. Choose **REST GETs only** in **Probe scope**. Under **Filter and connector profiles**, filter to one saved `QvRestConnector.exe` connection that uses a known read-only GET. Click **Check connections** with the monitoring app ID filled in. A profile file is optional.
+2. Check the status. `CONNECTOR_OK` means Qlik's native test returned a positive verdict. `PROBE_ERROR` includes an explicit negative verdict or a Qlik error. `REST_UNCONFIRMED` means the connector replied in a format the checker could not interpret. Compare the pilot with **Test Connection** in the Data load editor before expanding the run.
+3. Clear the name filter to check the other saved REST GETs, or choose **Standard checks and REST GETs** to include the other types. PowerShell supports the same scopes with `-RestMode GetOnly` and `-RestMode IncludeGet`. `-NameLike` also applies to REST runs.
+
+The checker sends `Doc.SendGenericCommandToCustomConnector` with the matched provider, `JsonRequest`, `testConnection`, an empty parameter list and the exact saved name in `qAppendConnection`. Qlik performs the test with the connection's settings. The checker requires an Engine ID match and an unambiguous name. It reads the HTTP method from the saved definitions available from QRS and the Engine. At least one must specify GET and every supplied definition must agree. A saved POST, an ambiguous method, or an explicitly configured method override produces `REST_SKIPPED`. The CSV excludes URLs, headers, connection strings and raw connector replies. [Qlik Engine command](https://help.qlik.com/en-US/sense-developer/November2025/Subsystems/EngineJSONAPI/Content/service-doc-sendgenericcommandtocustomconnector.htm) · [REST test method observed in Qlik's editor](https://community.qlik.com/discussion/comment/2152207) · [REST connector settings and test behavior](https://help.qlik.com/en-US/connectors/Subsystems/REST_connector_help/Content/Connectors_REST/Create-REST-connection/Create-REST-connection.htm)
+
+With no profile, the checker recognizes a literal JSON boolean or a single boolean field named `success` or `qSuccess` in the connector's `qResult` string. A string containing just `true` is a positive verdict. A JSON object containing `{"success":"true"}` is inconclusive because the field contains text. For an unfamiliar reply, the panel and CSV can show a recognized status token such as `status="OK"` to help identify a response rule. They omit arbitrary messages and response data. Qlik leaves the reply format to the connector.
+
+If your installed connector returns another format, one response rule can cover every eligible saved GET in the selected run. For example, **only if** you have verified that the installed connector returns a top-level `status` field equal to the string `OK` on success, save this JSON and select it in **Connector profiles (JSON)** or pass it with `-ProfilePath`. Each row still uses its own saved connection.
+
+```json
+[
+  { "scope": "rest-get", "provider": "QvRestConnector.exe", "parameters": [], "successField": "status", "successValue": "OK" }
+]
+```
+
+An individual profile takes precedence over the shared rule. The REST GET scopes always use the saved configuration with empty parameters. If an installed connector needs additional parameters, use a verified individual profile in **Standard checks and profiles**.
 
 ### Pilot one saved REST connection
+
+Use these steps to identify the installed connector's response contract for an inconclusive pilot or an individual profile.
 
 1. Open Chrome DevTools **Network** before opening the monitoring app so the app's WebSocket appears in the log. In the app's **Data load editor**, open the edit dialog for a saved REST connection with a known read-only **GET**. Click **Test Connection**. You can close the dialog without saving.
 2. To identify the connector's reply, use Chrome DevTools **Network** → **WS** → the app socket → **Messages** during the test. Find the `SendGenericCommandToCustomConnector` call for `JsonRequest` and `testConnection`, then match its request ID to the reply. Use the success indicator within `result.qResult`. Keep connection strings, headers, tokens and raw traffic out of the profile. [Qlik community example of the REST test method](https://community.qlik.com/discussion/comment/2152207) · [Engine connector command](https://help.qlik.com/en-US/sense-developer/November2025/Subsystems/EngineJSONAPI/Content/service-doc-sendgenericcommandtocustomconnector.htm)
@@ -113,6 +135,9 @@ ConvertTo-Json -InputObject $profiles -Depth 8 | Set-Content .\rest-profiles.jso
 | `ACCESS_DENIED` / `PROBE_ERROR` / `CHECK_NOT_CONFIRMED` | Inspect the QIX code, node and UTC time in the Engine or connector logs. Check source credentials, catalog permissions and the driver on that node. |
 | `TIMEOUT` / `SESSION_ERROR` / `CONTEXT_ERROR` | The client deadline expired, the WebSocket failed, or the checker could not establish the app context. A failed app context can affect many rows at once. |
 | `NEEDS_PROBE` / `INVENTORY_ONLY` | The connection was inventoried. An active check is still needed. |
+| `REST_SKIPPED` / `REST_UNCONFIRMED` | A REST GET was skipped before sending the connector command, or the connector replied with an unrecognized verdict. The Detail column distinguishes them. |
+
+The `Type` column identifies the saved connector. The `Probe` column identifies the selected Engine method. A `NO_ENGINE_MATCH` row has no QIX code because the checker never sent that method. On a `PROBE_ERROR` row, QIX code `4` means **Invalid path**. If the probe was a folder listing, check the saved path from the Engine node. Code `1008` means **Failed to connect to app**. Retry the affected connection on its own and correlate its UTC timestamp with the Engine log. [Qlik error codes](https://qlik.dev/apis/json-rpc/qix/errors/)
 
 When many rows report **OpenDoc failed**, the checker recorded one app setup failure for the affected connections. Their source probes did not run. The WebSocket handshake completed before this step. In the Chrome panel, expand **Filter and connector profiles** and retry with one known folder while resolving the app error.
 
@@ -129,4 +154,4 @@ For a critical connection, a small scheduled Qlik app can read one known row, a 
 
 For an existing dedicated test task, `POST /qrs/task/{taskId}/start/synchronous` returns a session ID when the task starts. An all-zero ID means it did not start. Read the outcome with `GET /qrs/executionresult?filter=ExecutionId eq {sessionId}` after execution. Retries can produce multiple results for the same session, so check the final attempt, execution node and time. The included checker uses the Engine probes above. [QRS task start, polling and execution results](https://help.qlik.com/en-US/sense-developer/November2026/Subsystems/RepositoryServiceAPI/Content/Sense_RepositoryServiceAPI/RepositoryServiceAPI-Task-Start-Task.htm)
 
-**Verification.** The PowerShell request handling and CSV classifications were exercised against simulated QRS and Engine responses. In Chrome for Testing, a form issued a Secure, HttpOnly cookie scoped to the test virtual proxy. Both the HTTPS inventory request and the Engine WebSocket received the session, and the extension exported the resulting CSV. Site-specific authentication, security rules and connector behavior require a run on your deployment.
+**Verification.** The PowerShell and Chrome clients were exercised against simulated QRS and Engine services. The simulated REST connector made HTTPS GETs to a local endpoint returning 200 or 503. The clients classified the corresponding verdicts, skipped saved POSTs and ambiguous definitions, and handled an unfamiliar reply with a shared rule. Form sign-in, app handling and CSV export were also exercised. Run a known-good saved GET to verify the installed Qlik connector's behavior on your deployment.

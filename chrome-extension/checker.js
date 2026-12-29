@@ -11,6 +11,7 @@
   const guid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
   const timeoutMs = 30000;
   const idKey = id => String(id || '').replace(/^\{|\}$/g, '').toLowerCase();
+  const isRest = type => /^QvRestConnector(?:\.exe)?$/i.test(type);
   const fields = ['CheckedUtc', 'Target', 'ConnectionId', 'Name', 'Type', 'Owner', 'Probe', 'Status', 'ElapsedMs', 'QixCode', 'Detail'];
   class CheckError extends Error {}
   class QixError extends CheckError {
@@ -18,6 +19,32 @@
       super('Engine or provider rejected the request.');
       this.code = Number.isInteger(code) ? code : '';
     }
+  }
+
+  // Keep only the saved HTTP method. Quoted values may themselves contain ";method=GET".
+  function restMethod(definition) {
+    if (typeof definition !== 'string' || !definition.trim()) return '';
+    let body = definition.trim();
+    if (/^CUSTOM\b/i.test(body)) {
+      const wrapped = /^CUSTOM\s+CONNECT\s+TO\s+(?:"([\s\S]*)"|'([\s\S]*)'|\[([\s\S]*)\])\s*;?$/i.exec(body);
+      if (!wrapped) return 'UNKNOWN';
+      body = (wrapped[1] ?? wrapped[2] ?? wrapped[3]).trim();
+    }
+    const pair = /\s*([a-z][a-z0-9_. -]*?)\s*=\s*(?:"((?:[^"]|"")*)"|'((?:[^']|'')*)'|\{((?:[^}]|}})*)\}|([^;'"\r\n{}]*))\s*(?:;|$)/iy;
+    let method = '';
+    while (pair.lastIndex < body.length) {
+      const field = pair.exec(body);
+      if (!field) return 'UNKNOWN';
+      const key = field[1].toLowerCase();
+      const value = (field[2] ?? field[3] ?? field[4] ?? field[5]).trim();
+      if (key === 'provider' && !isRest(value)) return 'UNKNOWN';
+      if (key === 'queryheaders' && /x-http-method|x-method-override/i.test(value)) return 'UNKNOWN';
+      if (key === 'method') {
+        if (method || !/^(GET|POST)$/i.test(value)) return 'UNKNOWN';
+        method = value.toUpperCase();
+      }
+    }
+    return method || 'UNKNOWN';
   }
 
   async function fetchInventory(signal) {
@@ -50,6 +77,7 @@
       }
       return {
         id: item.id, engineId: item.engineObjectId, name: item.name, type: item.type,
+        restMethod: isRest(item.type) ? restMethod(item.connectionstring) : '',
         owner: item.owner?.userId ? (item.owner.userDirectory || '') + '\\' + item.owner.userId : ''
       };
     }).sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
@@ -138,12 +166,13 @@
       const byId = new Map();
       const names = new Map();
       for (const item of qConnections) {
+        const name = String(item.qName || '').toLowerCase();
+        names.set(name, (names.get(name) || 0) + 1);
         if (!item.qId) continue;
         const key = idKey(item.qId);
         if (byId.has(key)) throw new CheckError('Duplicate Engine connection ID.');
-        byId.set(key, {id: item.qId, name: item.qName, type: item.qType});
-        const name = String(item.qName || '').toLowerCase();
-        names.set(name, (names.get(name) || 0) + 1);
+        byId.set(key, {id: item.qId, name: item.qName, type: item.qType,
+          restMethod: isRest(item.qType) ? restMethod(item.qConnectionString) : ''});
       }
       return {byId, names, call: (method, params) => call(handle, method, params), close: () => socket.close()};
     } catch (error) {
@@ -160,22 +189,30 @@
     try { entries = JSON.parse(await file.text()); } catch { throw new CheckError('Could not read the connector profile JSON.'); }
     if (!Array.isArray(entries)) throw new CheckError('The connector profile file must contain a JSON array.');
     for (const entry of entries) {
-      if (!entry || !guid.test(entry.connectionId) || typeof entry.provider !== 'string' || !entry.provider ||
+      const shared = entry?.scope === 'rest-get';
+      if (!entry || typeof entry.provider !== 'string' || !entry.provider ||
           !Array.isArray(entry.parameters) || !entry.parameters.every(p => typeof p === 'string') ||
           !['string', 'boolean', 'number'].includes(typeof entry.successValue) ||
           (entry.successField ? typeof entry.successField !== 'string' :
             typeof entry.successValue !== 'string' || !entry.successValue.trim())) {
         throw new CheckError('Invalid connector profile. Check the ID, provider, parameters and expected success value.');
       }
-      const key = idKey(entry.connectionId);
-      if (profiles.has(key)) throw new CheckError('Duplicate connection ID in the connector profiles.');
+      if (shared) {
+        if (Object.hasOwn(entry, 'connectionId') || !isRest(entry.provider) || entry.parameters.length) {
+          throw new CheckError('A shared REST GET rule requires a REST provider, empty parameters and no connectionId.');
+        }
+      } else if (Object.hasOwn(entry, 'scope') || !guid.test(entry.connectionId)) {
+        throw new CheckError('Use a connection GUID or the shared rest-get scope in the connector profile.');
+      }
+      const key = shared ? 'rest-get' : idKey(entry.connectionId);
+      if (profiles.has(key)) throw new CheckError('Duplicate connection ID or REST GET scope in the connector profiles.');
       profiles.set(key, entry);
     }
     return profiles;
   }
 
-  function methodFor(item, profile) {
-    if (profile) return 'SendGenericCommandToCustomConnector';
+  function methodFor(item, profile, nativeRest) {
+    if (profile || nativeRest) return 'SendGenericCommandToCustomConnector';
     const type = item.type.toLowerCase();
     if (type === 'folder' && item.name.toLowerCase() !== 'attachedfiles') return 'GetFolderItemsForConnection';
     if (['odbc', 'oledb', 'qvodbcconnectorpackage.exe'].includes(type)) return 'GetDatabases';
@@ -207,19 +244,59 @@
     return outcome('CONTEXT_ERROR', stage + ' failed' + (code === '' ? '' : ' (QIX ' + code + ')') + '. ' + hint, code);
   }
 
-  async function probe(engine, item, method, profile) {
+  function restReplyHint(raw) {
+    if (typeof raw !== 'string' || raw.length > 4096) return '';
+    const statusWord = /^(ok|success|successful|failed|failure|error|connected|disconnected|true|false|qvx_ok|qvx_connect_error)$/i;
+    if (statusWord.test(raw)) return ' Observed the text ' + JSON.stringify(raw) + '.';
+    let body;
+    try { body = JSON.parse(raw); } catch { return ''; }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return '';
+    const indicators = [];
+    for (const key of ['success', 'qSuccess', 'status', 'qStatus', 'qMessage', 'result', 'qResult']) {
+      const value = body[key];
+      if (typeof value === 'boolean' || (typeof value === 'string' && statusWord.test(value))) {
+        indicators.push(key + '=' + JSON.stringify(value));
+      }
+    }
+    return indicators.length ? ' Observed ' + indicators.join(', ') + '.' : '';
+  }
+
+  function nativeRestResult(raw) {
+    // Full-string matching rejects conflicting flags, duplicate keys and stringified booleans.
+    const verdict = typeof raw === 'string' && (/^\s*(true|false)\s*$/.exec(raw) ||
+      /^\s*\{\s*"(?:success|qSuccess)"\s*:\s*(true|false)\s*\}\s*$/.exec(raw));
+    if (verdict) {
+      return verdict[1] === 'true' ? outcome('CONNECTOR_OK', 'REST testConnection returned an explicit true verdict.')
+        : outcome('PROBE_ERROR', 'REST testConnection returned an explicit false verdict.');
+    }
+    return outcome('REST_UNCONFIRMED', 'REST testConnection replied without a recognized boolean verdict.' + restReplyHint(raw) + ' ' +
+      'Compare the reply from a known-good GET with a known failure and configure a shared REST GET response profile.');
+  }
+
+  async function probe(engine, item, method, profile, nativeRest) {
     const match = engine.byId.get(idKey(item.engineId)) || engine.byId.get(idKey(item.id));
-    if (!match) return outcome('NO_ENGINE_MATCH', 'No matching Engine connection ID for this app and identity.');
+    if (!match) return outcome('NO_ENGINE_MATCH', 'No matching Engine connection ID for this app and user. The selected probe was not sent.');
+    const custom = method === 'SendGenericCommandToCustomConnector';
     if (String(match.type).toLowerCase() !== item.type.toLowerCase() ||
-        (profile && (profile.provider.toLowerCase() !== item.type.toLowerCase() || match.name !== item.name ||
+        (profile && profile.provider.toLowerCase() !== item.type.toLowerCase()) ||
+        (custom && (!match.name || match.name !== item.name ||
           engine.names.get(item.name.toLowerCase()) !== 1))) {
       return outcome('CONTEXT_MISMATCH', 'Check the repository, Engine and profile mapping.');
     }
-    if (profile) {
+    if (nativeRest) {
+      const methods = [item.restMethod, match.restMethod].filter(Boolean);
+      if (!methods.length || !methods.every(saved => saved === 'GET')) {
+        return outcome('REST_SKIPPED', methods.includes('POST') ? 'The saved method is POST. No REST request was sent.'
+          : 'Could not verify a saved GET method. No REST request was sent.');
+      }
+      if (profile?.parameters.length) return outcome('REST_SKIPPED', 'This profile supplies custom parameters. Use the standard check for an individually verified profile.');
+    }
+    if (custom) {
       const {qResult} = await engine.call(method, {
         qProvider: match.type, qCommand: 'JsonRequest', qMethod: 'testConnection',
-        qParameters: profile.parameters, qAppendConnection: match.name
+        qParameters: profile?.parameters ?? [], qAppendConnection: match.name
       });
+      if (!profile) return nativeRestResult(qResult);
       let value = qResult;
       if (profile.successField) {
         try { value = JSON.parse(qResult)?.[profile.successField]; } catch { value = undefined; }
@@ -238,7 +315,7 @@
     return outcome('METADATA_OK', 'Engine returned metadata (' + list.length + ' entries).');
   }
 
-  async function checkConnections(inventory, appId, profiles, signal, onRow) {
+  async function checkConnections(inventory, appId, profiles, restMode, signal, onRow) {
     let engine;
     let blocked;
     try {
@@ -250,12 +327,15 @@
         };
         let state = outcome('INVENTORY_ONLY', '');
         if (appId) {
-          const profile = profiles.get(idKey(item.id));
-          row.Probe = methodFor(item, profile);
-          if (!row.Probe) {
+          const nativeRest = restMode !== 'profiles' && isRest(item.type);
+          const profile = profiles.get(idKey(item.id)) || (nativeRest ? profiles.get('rest-get') : undefined);
+          row.Probe = methodFor(item, profile, nativeRest);
+          if (nativeRest && item.restMethod === 'POST') {
+            state = outcome('REST_SKIPPED', 'The saved method is POST. No REST request was sent.');
+          } else if (!row.Probe) {
             let detail = 'Requires a connector-specific check.';
-            if (/^QvRestConnector(?:\.exe)?$/i.test(item.type)) {
-              detail = 'REST Test Connection requires a profile for this saved connection. Verify one read-only GET in the Data load editor.';
+            if (isRest(item.type)) {
+              detail = 'Choose REST GETs only in Probe scope to test saved GET connections.';
             } else if (item.type.toLowerCase() === 'folder' && item.name.toLowerCase() === 'attachedfiles') {
               detail = 'Check attachments from the app that owns them.';
             }
@@ -270,12 +350,16 @@
             if (blocked) state = blocked;
             else {
               const start = performance.now();
-              try { state = await probe(engine, item, row.Probe, profile); } catch (error) {
+              try { state = await probe(engine, item, row.Probe, profile, nativeRest); } catch (error) {
                 signal.throwIfAborted();
                 if (error instanceof QixError) {
                   state = [5, 401, 403, 3000, 4000].includes(error.code)
                     ? outcome('ACCESS_DENIED', 'Access denied during the probe.', error.code)
-                    : outcome('PROBE_ERROR', error.code === 2005 ? 'Missing connection credentials.' : error.message, error.code);
+                    : outcome('PROBE_ERROR', ({
+                      4: 'Qlik reports an invalid path. For a folder, check the saved path from the Engine node.',
+                      1008: 'Qlik failed to connect to the app during this probe. Retry this connection alone and check the Engine log at the CSV time.',
+                      2005: 'Missing connection credentials.'
+                    })[error.code] || error.message, error.code);
                 } else {
                   state = error.name === 'TimeoutError' ? outcome('TIMEOUT', 'Probe exceeded 30 seconds.')
                     : outcome('SESSION_ERROR', 'Engine exchange failed. The next probe opens a new session.');
@@ -324,6 +408,10 @@
   app.autocomplete = 'off';
   const currentApp = location.pathname.match(/\/sense\/app\/([^/]+)/i)?.[1];
   if (guid.test(currentApp)) app.value = currentApp;
+  const scope = add(add(dialog, 'label', 'Probe scope'), 'select');
+  add(scope, 'option', 'Standard checks and profiles').value = 'profiles';
+  add(scope, 'option', 'REST GETs only').value = 'only';
+  add(scope, 'option', 'Standard checks and REST GETs').value = 'include';
   const options = add(dialog, 'details');
   add(options, 'summary', 'Filter and connector profiles');
   const filter = add(add(options, 'label', 'Connection name contains'), 'input');
@@ -356,17 +444,20 @@
     const {signal} = controller;
     rows = [];
     summary.replaceChildren();
-    for (const input of [live, inventoryButton, download, app, filter, profileFile]) input.disabled = true;
+    for (const input of [live, inventoryButton, download, app, scope, filter, profileFile]) input.disabled = true;
     cancel.hidden = false;
     status.textContent = 'Reading the QRS inventory…';
     try {
       const profiles = await readProfiles(active && profileFile.files[0]);
       const contains = filter.value.trim().toLowerCase();
-      const items = (await fetchInventory(signal)).filter(item => item.name.toLowerCase().includes(contains));
+      const restMode = active ? scope.value : 'profiles';
+      const items = (await fetchInventory(signal)).filter(item => item.name.toLowerCase().includes(contains) &&
+        (restMode !== 'only' || isRest(item.type)));
+      if (!items.length && restMode === 'only') throw new CheckError('No saved Qlik REST connections matched this name filter.');
       if (!items.length) throw new CheckError('No visible connections matched. Check the filter and your Qlik account permissions.');
       const update = () => { status.textContent = 'Processed ' + rows.length + ' of ' + items.length + ' connections.'; };
       update();
-      await checkConnections(items, active ? appId : '', profiles, signal, row => { rows.push(row); update(); });
+      await checkConnections(items, active ? appId : '', profiles, restMode, signal, row => { rows.push(row); update(); });
       status.textContent = (active ? 'Results for ' : 'Inventoried ') + rows.length + ' connections.';
     } catch (error) {
       status.textContent = signal.aborted ? 'Canceled after ' + rows.length + ' completed connections.'
@@ -379,8 +470,10 @@
       }
       for (const [name, group] of groups) {
         const line = add(summary, 'li', name + ' · ' + group.length);
-        if (name === 'CONTEXT_ERROR') {
-          for (const detail of new Set(group.map(row => row.Detail))) add(line, 'div', detail);
+        if (['CONTEXT_ERROR', 'PROBE_ERROR', 'REST_SKIPPED', 'REST_UNCONFIRMED'].includes(name)) {
+          const details = new Set(group.map(row => name === 'PROBE_ERROR' && row.QixCode !== ''
+            ? 'QIX ' + row.QixCode + ' · ' + row.Detail : row.Detail));
+          for (const detail of details) add(line, 'div', detail);
         } else if (name === 'NEEDS_PROBE') {
           const types = new Map();
           for (const row of group) {
@@ -391,7 +484,7 @@
           add(line, 'div', Array.from(types, ([type, count]) => type + ' (' + count + ')').join(', '));
         }
       }
-      for (const input of [live, inventoryButton, app, filter, profileFile]) input.disabled = false;
+      for (const input of [live, inventoryButton, app, scope, filter, profileFile]) input.disabled = false;
       download.disabled = !rows.length;
       cancel.hidden = true;
       controller = null;

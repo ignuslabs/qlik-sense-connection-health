@@ -10,6 +10,7 @@
 #qlik-connection-health label { display: grid; gap: 4px; margin: 14px 0; font-weight: 600; }
 #qlik-connection-health input { font: inherit; font-weight: 400; width: 100%; min-width: 0; box-sizing: border-box; }
 #qlik-connection-health input[type=text] { border: 1px solid #8ba697; border-radius: 5px; padding: 7px 9px; background: white; color: #182e26; }
+#qlik-connection-health select { width: 100%; font: inherit; font-weight: 400; padding: 7px 9px; background: white; color: #182e26; border: 1px solid #8ba697; border-radius: 5px; }
 #qlik-connection-health details { margin: 6px 0 14px; }
 #qlik-connection-health summary { cursor: pointer; }
 #qlik-connection-health .qh-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }

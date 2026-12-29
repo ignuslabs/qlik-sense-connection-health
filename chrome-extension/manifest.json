@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "minimum_chrome_version": "116",
   "name": "Qlik Connection Health",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Check saved data connections from your signed-in Qlik Sense Enterprise on Windows tab.",
   "permissions": ["activeTab", "scripting"],
   "action": {

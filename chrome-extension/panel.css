@@ -1,0 +1,22 @@
+#qlik-connection-health {
+  box-sizing: border-box; position: fixed; inset: 0; margin: auto; width: min(530px, 94vw);
+  max-height: 90vh; overflow: auto; height: fit-content; padding: 24px; border: 1px solid #bdcdc5;
+  border-radius: 12px; background: #fff; color: #182e26; box-shadow: 0 14px 50px #16362633;
+  font: 14px/1.5 "Inter", system-ui, sans-serif; text-align: left; color-scheme: light;
+}
+#qlik-connection-health::backdrop { background: #172c2555; }
+#qlik-connection-health h2 { font: 650 22px/1.25 "Inter", system-ui, sans-serif; margin: 0; color: #182e26; }
+#qlik-connection-health p { margin: 8px 0 12px; overflow-wrap: anywhere; }
+#qlik-connection-health label { display: grid; gap: 4px; margin: 14px 0; font-weight: 600; }
+#qlik-connection-health input { font: inherit; font-weight: 400; width: 100%; min-width: 0; box-sizing: border-box; }
+#qlik-connection-health input[type=text] { border: 1px solid #8ba697; border-radius: 5px; padding: 7px 9px; background: white; color: #182e26; }
+#qlik-connection-health details { margin: 6px 0 14px; }
+#qlik-connection-health summary { cursor: pointer; }
+#qlik-connection-health .qh-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
+#qlik-connection-health button { appearance: none; font: 600 14px/1.3 "Inter", system-ui, sans-serif; cursor: pointer; padding: 8px 12px; border: 1px solid #728e80; border-radius: 6px; background: white; color: #213c30; }
+#qlik-connection-health button.qh-primary { background: #16553f; border-color: #16553f; color: white; }
+#qlik-connection-health button:disabled { opacity: .48; cursor: default; }
+#qlik-connection-health [hidden] { display: none; }
+#qlik-connection-health :focus-visible { outline: 2px solid #2274ab; outline-offset: 2px; }
+#qlik-connection-health [role=status] { margin-top: 14px; font-weight: 600; }
+#qlik-connection-health ul { margin: 8px 0; padding-left: 22px; }

@@ -3,14 +3,15 @@
 .SYNOPSIS
 Inventories saved Qlik Sense Enterprise on Windows data connections and probes them through Qlik Engine.
 .DESCRIPTION
-Uses Windows authentication at a virtual proxy, or a Qlik client certificate against named
-nodes. Active probes require an existing app that the monitoring identity can open and reload.
+Uses Windows authentication or a supplied Qlik session at a virtual proxy, or a Qlik client
+certificate against named nodes. Active probes require an app the identity can open and reload.
 See Qlik-connection-health.md for examples, connector profiles and exit codes.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Proxy')]
 param(
     [Parameter(Mandatory, ParameterSetName = 'Proxy')] [uri] $ProxyUrl,
     [Parameter(ParameterSetName = 'Proxy')] [string] $UserAgent = 'Windows QlikConnectionHealth',
+    [Parameter(ParameterSetName = 'Proxy')] [ValidateNotNullOrEmpty()] [string] $SessionCookieName,
     [Parameter(Mandatory, ParameterSetName = 'Direct')] [string] $RepositoryHost,
     [Parameter(ParameterSetName = 'Direct')] [string[]] $EngineHost,
     [Parameter(ParameterSetName = 'Direct')] [ValidateRange(1,65535)] [int] $QrsPort = 4242,
@@ -31,6 +32,27 @@ Import-Module Microsoft.PowerShell.Utility
 $direct = $PSCmdlet.ParameterSetName -eq 'Direct'
 $webSession = [Microsoft.PowerShell.Commands.WebRequestSession]::new()
 
+function Set-ProxySessionCookie {
+    $secret = Read-Host -Prompt "Session cookie value for $($ProxyUrl.Host) (masked)" -AsSecureString
+    $pointer = [IntPtr]::Zero
+    try {
+        if (!$secret -or !$secret.Length) { throw 'Missing value.' }
+        $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
+        $value = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
+        if ($value -match '[\s;,\x00-\x1f\x7f]') { throw 'Expected one cookie value.' }
+        $path = $ProxyUrl.AbsolutePath.TrimEnd('/') + '/'
+        $cookie = [Net.Cookie]::new($SessionCookieName, $value, $path)
+        $cookie.Secure = $true
+        $cookie.HttpOnly = $true
+        $webSession.Cookies.Add([uri]("$qrsBase/"), $cookie)
+    } catch {
+        throw 'Invalid session cookie. Supply the configured cookie name and one value at the masked prompt.'
+    } finally {
+        if ($pointer -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
+        if ($secret) { $secret.Dispose() }
+    }
+}
+
 function Get-Inventory {
     $key = [guid]::NewGuid().ToString('N').Substring(0,16)
     $headers = @{ 'X-Qlik-Xrfkey' = $key; Accept = 'application/json' }
@@ -46,20 +68,37 @@ function Get-Inventory {
         $request.Certificate = $ClientCertificate
         $request.MaximumRedirection = 0
     } else {
-        $request.UseDefaultCredentials = $true
         $request.UserAgent = $UserAgent
+        if ($SessionCookieName) { $request.MaximumRedirection = 0 } else { $request.UseDefaultCredentials = $true }
     }
     try {
         $reply = Invoke-WebRequest @request
     } catch {
-        $status = $_.Exception.Response.StatusCode
+        $status = [int]$_.Exception.Response.StatusCode
         $reason = if ($status) { 'HTTP {0}' -f [int]$status } else { $_.Exception.GetBaseException().GetType().Name }
+        if ($status -eq 403) { throw 'QRS inventory returned HTTP 403. Check data-connection read permissions for this account and proxy access.' }
+        if ($status -eq 404) { throw 'QRS inventory returned HTTP 404. Check the external virtual proxy prefix and its /qrs/ route.' }
+        if (!$direct -and ($status -eq 401 -or ($status -ge 300 -and $status -lt 400))) {
+            throw "QRS requires sign-in ($reason). Open the Chrome checker in a signed-in Qlik tab or supply a fresh session for this virtual proxy."
+        }
         throw "QRS inventory failed ($reason). Check the URL, identity, certificate trust and repository access."
     }
+    $body = $reply.Content
+    if ($body -is [byte[]]) { $body = [Text.Encoding]::UTF8.GetString($body) }
+    $body = ([string]$body).TrimStart([char]0xFEFF)
     try {
-        $items = ConvertFrom-Json -InputObject $reply.Content -AsHashtable -NoEnumerate
+        $items = ConvertFrom-Json -InputObject $body -AsHashtable -NoEnumerate
     } catch {
-        throw 'QRS did not return a JSON list. Check the virtual proxy prefix and authentication method.'
+        $status = [int]$reply.StatusCode
+        $mime = ($reply.Headers['Content-Type'] -join ',').Split(';')[0].Trim()
+        if ($mime -eq 'text/html' -or $body -match '^\s*<') {
+            $finalUri = $reply.BaseResponse.RequestMessage.RequestUri
+            $requestedUri = [uri]$request.Uri
+            $redirect = if ($finalUri -and ($finalUri.Authority -ne $requestedUri.Authority -or $finalUri.AbsolutePath -ne $requestedUri.AbsolutePath)) { ' after a redirect' } else { '' }
+            $hint = if ($direct) { 'Check the direct QRS service route.' } else { 'For form sign-in, open the Chrome checker in the signed-in Qlik tab. Also verify that this proxy routes /qrs/.' }
+            throw "QRS returned a web page$redirect (HTTP $status) where inventory JSON was expected. $hint"
+        }
+        throw "QRS returned invalid inventory JSON (HTTP $status). Check that the proxy routes /qrs/ to the repository service."
     }
     if ($items -isnot [array]) { throw 'QRS returned an unexpected inventory response.' }
     foreach ($item in $items) {
@@ -156,7 +195,7 @@ function Open-EngineContext([uri] $Address) {
             $socket.Options.SetRequestHeader('X-Qlik-User', $identity)
         } else {
             $socket.Options.Cookies = $webSession.Cookies
-            $socket.Options.UseDefaultCredentials = $true
+            $socket.Options.UseDefaultCredentials = !$SessionCookieName
             $socket.Options.SetRequestHeader('User-Agent', $UserAgent)
         }
         [void]$socket.ConnectAsync($Address, $deadline.Token).GetAwaiter().GetResult()
@@ -319,6 +358,7 @@ try {
             throw 'Use an HTTPS proxy base URL with an optional virtual proxy prefix.'
         }
         $qrsBase = $ProxyUrl.AbsoluteUri.TrimEnd('/')
+        if ($SessionCookieName) { Set-ProxySessionCookie }
         $builder = [UriBuilder]::new("$qrsBase/app/$AppId")
         $builder.Scheme = 'wss'
         $targets += @{ Label = "proxy $qrsBase"; Address = $builder.Uri; Context = $null; Blocked = $null }

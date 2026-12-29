@@ -1,8 +1,18 @@
 # Qlik Sense connection health
 
-A PowerShell checker for the saved **Data connections** in the Qlik Management Console (QMC) on Qlik Sense Enterprise on Windows. It lists connections through the Qlik Repository Service (QRS), probes them through Qlik Engine, and writes a CSV with the target, connection name, owner, method, status, elapsed time, and Qlik error code.
+Check the saved **Data connections** in the Qlik Management Console (QMC) on Qlik Sense Enterprise on Windows. Run interactive checks from a signed-in Chrome tab or use PowerShell for automation. Both list connections through the Qlik Repository Service (QRS), probe them through Qlik Engine, and produce a CSV with the target, connection name, owner, method, status, elapsed time and Qlik error code.
 
 ## Quick start
+
+### Use your signed-in Chrome tab
+
+1. [Download the repository ZIP](https://github.com/ignuslabs/qlik-sense-connection-health/archive/refs/heads/main.zip) and extract it, or use a local clone. In Chrome 116 or later, open `chrome://extensions`, enable **Developer mode**, select **Load unpacked**, and choose the [chrome-extension](chrome-extension/) folder containing `manifest.json`.
+2. Sign in normally and open your Qlik Hub, QMC or monitoring app. For example, open `https://qs.example.com/qs/hub` and click **Qlik Connection Health** in Chrome's extensions menu. The checker takes the host and virtual proxy prefix from that tab.
+3. Choose **Inventory only** to verify access. For live probes, enter your monitoring app GUID and choose **Check connections**. Opening the checker from the monitoring app fills in its GUID automatically. Keep the Qlik tab open, then choose **Download CSV**.
+
+Chrome attaches the tab's first-party session cookies to the HTTPS inventory request and the secure Engine WebSocket. The extension asks for access to the selected tab when clicked. It has no cookie-reading permission. The check runs as the signed-in Qlik user. [Chrome active-tab access](https://developer.chrome.com/docs/extensions/develop/concepts/activeTab) · [Qlik proxy sessions](https://help.qlik.com/en-US/sense-developer/November2025/Subsystems/Platform/Content/Sense_PlatformOverview/Integration/expose-qlik-sense.htm)
+
+### Run from PowerShell
 
 Run the following in PowerShell 7.2 or later on Windows. Set `$site` to the base URL of a Windows-authenticated Qlik proxy, including its virtual proxy prefix if applicable.
 
@@ -31,4 +41,4 @@ Import-Csv .\health.csv | Group-Object Status | Select-Object Count, Name
 
 The setup guide includes the API calls, a multi-node example, connector profiles, status definitions, scheduler exit codes, and a procedure for verifying an actual data read. [Setup and API guide](Qlik-connection-health.md)
 
-Request handling and report classifications have been tested against simulated QRS and Engine endpoints. Use a small first run to validate your site's authentication and installed connectors.
+Use the Chrome option for interactive form sign-in. PowerShell also accepts an administrator-issued Qlik session at a masked prompt with `-SessionCookieName`. For scheduled jobs, use the Windows or certificate mode described in the guide.

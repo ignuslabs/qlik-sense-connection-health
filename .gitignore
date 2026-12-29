@@ -1,0 +1,13 @@
+# Local check results and connector configuration
+*.csv
+profiles.json
+*.local.json
+
+# Certificate exports and keys
+*.cer
+*.key
+*.p12
+*.pem
+*.pfx
+
+.DS_Store

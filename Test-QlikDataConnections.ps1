@@ -1,0 +1,359 @@
+#requires -Version 7.2
+<#
+.SYNOPSIS
+Inventories saved Qlik Sense Enterprise on Windows data connections and probes them through Qlik Engine.
+.DESCRIPTION
+Uses Windows authentication at a virtual proxy, or a Qlik client certificate against named
+nodes. Active probes require an existing app that the monitoring identity can open and reload.
+See Qlik-connection-health.md for examples, connector profiles and exit codes.
+#>
+[CmdletBinding(DefaultParameterSetName = 'Proxy')]
+param(
+    [Parameter(Mandatory, ParameterSetName = 'Proxy')] [uri] $ProxyUrl,
+    [Parameter(ParameterSetName = 'Proxy')] [string] $UserAgent = 'Windows QlikConnectionHealth',
+    [Parameter(Mandatory, ParameterSetName = 'Direct')] [string] $RepositoryHost,
+    [Parameter(ParameterSetName = 'Direct')] [string[]] $EngineHost,
+    [Parameter(ParameterSetName = 'Direct')] [ValidateRange(1,65535)] [int] $QrsPort = 4242,
+    [Parameter(ParameterSetName = 'Direct')] [ValidateRange(1,65535)] [int] $EnginePort = 4747,
+    [Parameter(Mandatory, ParameterSetName = 'Direct')] [Security.Cryptography.X509Certificates.X509Certificate2] $ClientCertificate,
+    [Parameter(Mandatory, ParameterSetName = 'Direct')] [ValidatePattern('^[^;\x00-\x1f\x7f]+$')] [string] $UserDirectory,
+    [Parameter(Mandatory, ParameterSetName = 'Direct')] [ValidatePattern('^[^;\x00-\x1f\x7f]+$')] [string] $UserId,
+    [guid] $AppId,
+    [switch] $InventoryOnly,
+    [string] $NameLike = '*',
+    [string] $ProfilePath,
+    [ValidateRange(1,600)] [int] $TimeoutSec = 30,
+    [string] $OutCsv = ('qlik-connections-{0}.csv' -f [datetime]::UtcNow.ToString('yyyyMMdd-HHmmssfff'))
+)
+
+$ErrorActionPreference = 'Stop'
+Import-Module Microsoft.PowerShell.Utility
+$direct = $PSCmdlet.ParameterSetName -eq 'Direct'
+$webSession = [Microsoft.PowerShell.Commands.WebRequestSession]::new()
+
+function Get-Inventory {
+    $key = [guid]::NewGuid().ToString('N').Substring(0,16)
+    $headers = @{ 'X-Qlik-Xrfkey' = $key; Accept = 'application/json' }
+    $request = @{
+        Uri = "$qrsBase/qrs/dataconnection/full?xrfkey=$key"
+        Headers = $headers
+        Method = 'Get'
+        TimeoutSec = $TimeoutSec
+        WebSession = $webSession
+    }
+    if ($direct) {
+        $headers['X-Qlik-User'] = $identity
+        $request.Certificate = $ClientCertificate
+        $request.MaximumRedirection = 0
+    } else {
+        $request.UseDefaultCredentials = $true
+        $request.UserAgent = $UserAgent
+    }
+    try {
+        $reply = Invoke-WebRequest @request
+    } catch {
+        $status = $_.Exception.Response.StatusCode
+        $reason = if ($status) { 'HTTP {0}' -f [int]$status } else { $_.Exception.GetBaseException().GetType().Name }
+        throw "QRS inventory failed ($reason). Check the URL, identity, certificate trust and repository access."
+    }
+    try {
+        $items = ConvertFrom-Json -InputObject $reply.Content -AsHashtable -NoEnumerate
+    } catch {
+        throw 'QRS did not return a JSON list. Check the virtual proxy prefix and authentication method.'
+    }
+    if ($items -isnot [array]) { throw 'QRS returned an unexpected inventory response.' }
+    foreach ($item in $items) {
+        if (!$item.id -or !$item.name -or !$item.type) { throw 'QRS returned an incomplete connection record.' }
+        if ($item.name -notlike $NameLike) { continue }
+        $owner = if ($item.owner.userId) { '{0}\{1}' -f $item.owner.userDirectory, $item.owner.userId }
+        [pscustomobject]@{
+            Id = [guid]::Parse($item.id).ToString()
+            EngineId = [string]$item.engineObjectId
+            Name = [string]$item.name
+            Type = [string]$item.type
+            Owner = [string]$owner
+        }
+    }
+}
+
+function Read-Profiles {
+    $profiles = @{}
+    if (!$ProfilePath) { return $profiles }
+    try {
+        $entries = Get-Content -LiteralPath $ProfilePath -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
+    } catch { throw 'Could not read the connector profile JSON file.' }
+    if ($entries -isnot [array]) { throw 'The connector profile file must contain a JSON array.' }
+    foreach ($entry in $entries) {
+        $key = [guid]::Parse($entry.connectionId).ToString()
+        if ($profiles.ContainsKey($key)) { throw "Duplicate connector profile for $key." }
+        if (!$entry.provider -or $entry.parameters -isnot [array] -or !$entry.Contains('successValue')) {
+            throw "Profile $key requires provider, parameters and successValue."
+        }
+        foreach ($arg in $entry.parameters) {
+            if ($arg -isnot [string]) { throw "Profile $key parameters must be strings." }
+        }
+        $expected = $entry.successValue
+        if ($null -eq $expected -or $expected -is [array] -or $expected -is [Collections.IDictionary]) {
+            throw "Profile $key requires a scalar successValue."
+        }
+        if (!$entry.successField -and ($expected -isnot [string] -or [string]::IsNullOrWhiteSpace($expected))) {
+            throw "Profile $key requires a nonempty text successValue or a JSON successField."
+        }
+        $profiles[$key] = $entry
+    }
+    return $profiles
+}
+
+# QIX sends notifications on the same socket as RPC replies. Read complete UTF-8 messages
+# and wait for the ID of the current call, with a single deadline for the entire exchange.
+function Invoke-Qix($Context, [int] $Handle, [string] $Method, [hashtable] $Arguments) {
+    $Context.Sequence++
+    $payload = @{ jsonrpc = '2.0'; id = $Context.Sequence; handle = $Handle; method = $Method; params = $Arguments }
+    $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $payload -Depth 12 -Compress))
+    $segment = [ArraySegment[byte]]::new($bytes)
+    $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($TimeoutSec))
+    try {
+        $socket = $Context.Socket
+        [void]$socket.SendAsync($segment, [Net.WebSockets.WebSocketMessageType]::Text, $true, $deadline.Token).GetAwaiter().GetResult()
+        $buffer = [byte[]]::new(16384)
+        $incoming = [ArraySegment[byte]]::new($buffer)
+        while ($true) {
+            $message = [IO.MemoryStream]::new()
+            try {
+                do {
+                    $part = $socket.ReceiveAsync($incoming, $deadline.Token).GetAwaiter().GetResult()
+                    if ($part.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Text) {
+                        throw [IO.IOException]::new('Engine session closed or returned a non-text message.')
+                    }
+                    if ($message.Length + $part.Count -gt 64MB) { throw [IO.InvalidDataException]::new('Engine reply exceeds 64 MiB.') }
+                    $message.Write($buffer, 0, $part.Count)
+                } until ($part.EndOfMessage)
+                $json = [Text.Encoding]::UTF8.GetString($message.GetBuffer(), 0, [int]$message.Length)
+                $reply = ConvertFrom-Json -InputObject $json -AsHashtable
+            } finally { $message.Dispose() }
+            if ($reply.id -ne $Context.Sequence) { continue }
+            if ($reply.error) {
+                $exception = [InvalidOperationException]::new("QIX rejected $Method.")
+                $exception.Data['QixCode'] = [int]$reply.error.code
+                throw $exception
+            }
+            if ($reply.result -isnot [Collections.IDictionary]) { throw [IO.InvalidDataException]::new('Missing QIX result.') }
+            return $reply.result
+        }
+    } catch {
+        if ($deadline.IsCancellationRequested) { throw [TimeoutException]::new("Deadline exceeded for $Method.") }
+        throw
+    } finally { $deadline.Dispose() }
+}
+
+function Open-EngineContext([uri] $Address) {
+    $socket = [Net.WebSockets.ClientWebSocket]::new()
+    $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($TimeoutSec))
+    $stage = 'WebSocket handshake'
+    try {
+        if ($direct) {
+            [void]$socket.Options.ClientCertificates.Add($ClientCertificate)
+            $socket.Options.SetRequestHeader('X-Qlik-User', $identity)
+        } else {
+            $socket.Options.Cookies = $webSession.Cookies
+            $socket.Options.UseDefaultCredentials = $true
+            $socket.Options.SetRequestHeader('User-Agent', $UserAgent)
+        }
+        [void]$socket.ConnectAsync($Address, $deadline.Token).GetAwaiter().GetResult()
+        $context = @{ Socket = $socket; Sequence = 0; Handle = 0; ById = @{}; NameCounts = @{} }
+        $stage = 'OpenDoc'
+        $opened = Invoke-Qix $context -1 'OpenDoc' @{ qDocName = $AppId.ToString(); qNoData = $true }
+        $context.Handle = [int]$opened.qReturn.qHandle
+        if ($context.Handle -le 0) { throw [IO.InvalidDataException]::new('Missing document handle.') }
+        $stage = 'GetConnections'
+        $visible = Invoke-Qix $context $context.Handle 'GetConnections' @{}
+        if ($visible.qConnections -isnot [array]) { throw [IO.InvalidDataException]::new('Missing Engine connection list.') }
+        foreach ($entry in $visible.qConnections) {
+            if (!$entry.qId) { continue }
+            $key = ([string]$entry.qId).Trim('{}')
+            if ($context.ById.ContainsKey($key)) { throw [IO.InvalidDataException]::new('Duplicate Engine connection ID.') }
+            $context.ById[$key] = @{ Id = $entry.qId; Name = $entry.qName; Type = $entry.qType }
+            if ($entry.qName) { $context.NameCounts[$entry.qName]++ }
+        }
+        return $context
+    } catch {
+        $_.Exception.GetBaseException().Data['QixStage'] = $stage
+        $socket.Dispose()
+        throw
+    } finally { $deadline.Dispose() }
+}
+
+function Get-ProbeMethod($Connection, $Profile) {
+    if ($Profile) { return 'SendGenericCommandToCustomConnector' }
+    if ($Connection.Type -eq 'folder' -and $Connection.Name -ne 'AttachedFiles') { return 'GetFolderItemsForConnection' }
+    if ($Connection.Type -in 'ODBC','OLEDB','QvOdbcConnectorPackage.exe') { return 'GetDatabases' }
+    return ''
+}
+
+function Test-ConnectorResult($Result, $Profile) {
+    if ($Result.qResult -isnot [string]) { return $false }
+    if (!$Profile.successField) { return $Result.qResult -ceq $Profile.successValue }
+    try { $body = ConvertFrom-Json -InputObject $Result.qResult -AsHashtable -ErrorAction Stop } catch { return $false }
+    if ($body -isnot [Collections.IDictionary] -or !$body.Contains($Profile.successField)) { return $false }
+    # Compare JSON values so a string such as "false" cannot satisfy a Boolean success flag.
+    $actual = ConvertTo-Json -InputObject $body[$Profile.successField] -Compress
+    $expected = ConvertTo-Json -InputObject $Profile.successValue -Compress
+    return $actual -ceq $expected
+}
+
+function Test-OneConnection($Connection, $Route) {
+    $profile = $profiles[$Connection.Id]
+    $row = [pscustomobject][ordered]@{
+        CheckedUtc = [datetime]::UtcNow.ToString('o'); Target = $Route.Label
+        ConnectionId = $Connection.Id; Name = $Connection.Name; Type = $Connection.Type; Owner = $Connection.Owner
+        Probe = ''; Status = ''; ElapsedMs = $null; QixCode = $null; Detail = ''
+    }
+    if ($InventoryOnly) { $row.Status = 'INVENTORY_ONLY'; return $row }
+    $row.Probe = Get-ProbeMethod $Connection $profile
+    if (!$row.Probe) {
+        $row.Status = 'NEEDS_PROBE'
+        $row.Detail = if ($Connection.Name -eq 'AttachedFiles') { 'Attachment access depends on the consuming app.' } else { 'Configure a connector-specific read-only check.' }
+        return $row
+    }
+    if (!$Route.Context -and !$Route.Blocked) {
+        try { $Route.Context = Open-EngineContext $Route.Address } catch {
+            $cause = $_.Exception.GetBaseException()
+            $Route.Blocked = '{0} failed ({1}). Check the target, TLS, identity and app permissions.' -f $cause.Data['QixStage'],$cause.GetType().Name
+            $Route.SetupCode = $cause.Data['QixCode']
+        }
+    }
+    if ($Route.Blocked) {
+        $row.Status = 'CONTEXT_ERROR'; $row.Detail = $Route.Blocked; $row.QixCode = $Route.SetupCode
+        return $row
+    }
+    $context = $Route.Context
+    $entry = $context.ById[$Connection.EngineId.Trim('{}')]
+    if (!$entry) { $entry = $context.ById[$Connection.Id] }
+    if (!$entry) {
+        $row.Status = 'NO_ENGINE_MATCH'; $row.Detail = 'No matching ID in GetConnections for this app and identity.'
+        return $row
+    }
+    if ($entry.Type -ne $Connection.Type -or ($profile -and ($profile.provider -ne $entry.Type -or $entry.Name -cne $Connection.Name -or $context.NameCounts[$Connection.Name] -ne 1))) {
+        $row.Status = 'CONTEXT_MISMATCH'; $row.Detail = 'Repository, Engine or connector profile metadata differs. Refresh the inventory and check the mapping.'
+        return $row
+    }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        if ($profile) {
+            $arguments = @{
+                qProvider = $entry.Type; qCommand = 'JsonRequest'; qMethod = 'testConnection'
+                qParameters = $profile.parameters; qAppendConnection = $entry.Name
+            }
+            $result = Invoke-Qix $context $context.Handle $row.Probe $arguments
+            if (Test-ConnectorResult $result $profile) {
+                $row.Status = 'CONNECTOR_OK'; $row.Detail = 'Connector returned the configured success value.'
+            } else {
+                $row.Status = 'CHECK_NOT_CONFIRMED'; $row.Detail = 'Connector response did not match the configured success value.'
+            }
+        } else {
+            $arguments = @{ qConnectionId = $entry.Id }
+            $field = 'qDatabases'
+            if ($row.Probe -eq 'GetFolderItemsForConnection') { $field = 'qFolderItems' }
+            $result = Invoke-Qix $context $context.Handle $row.Probe $arguments
+            $items = $result[$field]
+            if ($items -isnot [array]) {
+                $row.Status = 'UNEXPECTED_REPLY'; $row.Detail = 'Expected a metadata list from the Engine.'
+            } elseif ($items.Count -eq 0) {
+                $row.Status = 'EMPTY_RESULT'; $row.Detail = 'No visible items. An empty source or a provider without catalog support is possible.'
+            } elseif (!($items | Where-Object { ![string]::IsNullOrWhiteSpace($_.qName) } | Select-Object -First 1)) {
+                $row.Status = 'UNEXPECTED_REPLY'; $row.Detail = 'The metadata list contained no named entries.'
+            } else {
+                $row.Status = 'METADATA_OK'; $row.Detail = 'Engine returned metadata ({0} entries).' -f $items.Count
+            }
+        }
+    } catch {
+        $cause = $_.Exception.GetBaseException()
+        if ($cause.Data.Contains('QixCode')) {
+            $row.QixCode = $cause.Data['QixCode']
+            $row.Status = 'PROBE_ERROR'; $row.Detail = 'Engine or provider rejected the probe. Check the Engine and connector logs at this time.'
+            if ($row.QixCode -in 5,401,403,3000,4000) { $row.Status = 'ACCESS_DENIED'; $row.Detail = 'Access denied during the probe. Check the Qlik and source identities.' }
+            if ($row.QixCode -eq 2005) { $row.Detail = 'Qlik reports missing connection credentials.' }
+        } else {
+            $row.Status = 'SESSION_ERROR'; $row.Detail = 'The Engine exchange failed. The next probe opens a new session.'
+            if ($cause -is [TimeoutException] -or $cause -is [OperationCanceledException]) { $row.Status = 'TIMEOUT'; $row.Detail = 'The probe exceeded the client deadline.' }
+            $context.Socket.Dispose()
+            $Route.Context = $null
+        }
+    } finally { $row.ElapsedMs = $timer.ElapsedMilliseconds }
+    return $row
+}
+
+function Save-Report($Rows) {
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutCsv)
+    $directory = [IO.Path]::GetDirectoryName($path)
+    $temp = [IO.Path]::Combine($directory, [IO.Path]::GetRandomFileName())
+    try {
+        foreach ($row in $Rows) {
+            foreach ($column in 'Name','Type','Owner') {
+                if ($row.$column -match '^\s*[=+@-]|^[\t\r\n]') { $row.$column = "'" + $row.$column }
+            }
+        }
+        $Rows | Export-Csv -LiteralPath $temp -Encoding utf8BOM
+        [IO.File]::Move($temp, $path, $true)
+    } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+    Write-Host "CSV saved to $path"
+}
+
+try {
+    if (!$InventoryOnly -and (!$AppId -or $AppId -eq [guid]::Empty)) { throw 'Supply -AppId for active probes or use -InventoryOnly.' }
+    $targets = @()
+    if ($direct) {
+        if (!$ClientCertificate.HasPrivateKey) { throw 'The Qlik client certificate must have an accessible private key.' }
+        if (!$EngineHost) { $EngineHost = @($RepositoryHost) }
+        foreach ($node in @($RepositoryHost) + $EngineHost) {
+            if ([uri]::CheckHostName($node) -eq [UriHostNameType]::Unknown) { throw 'Direct mode expects host names without a scheme, port or path.' }
+        }
+        $identity = 'UserDirectory={0}; UserId={1}' -f $UserDirectory,$UserId
+        $qrsBase = [UriBuilder]::new('https', $RepositoryHost, $QrsPort).Uri.GetLeftPart([UriPartial]::Authority)
+        foreach ($node in ($EngineHost | Select-Object -Unique)) {
+            $address = [UriBuilder]::new('wss', $node, $EnginePort, ('/app/{0}' -f $AppId)).Uri
+            $targets += @{ Label = $node; Address = $address; Context = $null; Blocked = $null }
+        }
+    } else {
+        if (!$ProxyUrl.IsAbsoluteUri -or $ProxyUrl.Scheme -ne 'https' -or $ProxyUrl.UserInfo -or $ProxyUrl.Query -or $ProxyUrl.Fragment) {
+            throw 'Use an HTTPS proxy base URL with an optional virtual proxy prefix.'
+        }
+        $qrsBase = $ProxyUrl.AbsoluteUri.TrimEnd('/')
+        $builder = [UriBuilder]::new("$qrsBase/app/$AppId")
+        $builder.Scheme = 'wss'
+        $targets += @{ Label = "proxy $qrsBase"; Address = $builder.Uri; Context = $null; Blocked = $null }
+    }
+    if ($InventoryOnly) { $targets = @(@{ Label = "repository $qrsBase"; Context = $null }) }
+    $profiles = Read-Profiles
+    $inventory = @(Get-Inventory | Sort-Object Name,Id)
+    if (!$inventory.Count) { throw 'No visible QRS connections matched. Check the identity, security rules and -NameLike.' }
+    $rows = [Collections.Generic.List[object]]::new()
+    foreach ($route in $targets) {
+        try {
+            foreach ($connection in $inventory) { $rows.Add((Test-OneConnection $connection $route)) }
+        } finally {
+            if ($route.Context) {
+                $socket = $route.Context.Socket
+                $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(2))
+                try {
+                    if ($socket.State -eq [Net.WebSockets.WebSocketState]::Open) {
+                        [void]$socket.CloseOutputAsync([Net.WebSockets.WebSocketCloseStatus]::NormalClosure, 'Checks complete', $deadline.Token).GetAwaiter().GetResult()
+                    }
+                } catch {
+                    # All probe replies for this route have already been collected.
+                } finally {
+                    $socket.Dispose()
+                    $deadline.Dispose()
+                }
+            }
+        }
+    }
+    Save-Report $rows
+    foreach ($group in ($rows | Group-Object Status | Sort-Object Name)) { Write-Host ('{0,5}  {1}' -f $group.Count,$group.Name) }
+    if (@($rows | Where-Object { $_.Status -in 'PROBE_ERROR','ACCESS_DENIED','CHECK_NOT_CONFIRMED' }).Count) { exit 1 }
+    if (@($rows | Where-Object { $_.Status -notin 'METADATA_OK','CONNECTOR_OK','INVENTORY_ONLY' }).Count) { exit 2 }
+    exit 0
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 2
+}

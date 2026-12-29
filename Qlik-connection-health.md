@@ -67,6 +67,13 @@ Direct mode uses a Qlik client certificate with its private key, a trusted serve
 
 The default sweep reports `NEEDS_PROBE` for an unconfigured provider, a web-file connection, or the app-specific `AttachedFiles` connection. For a custom connector, confirm the installed version's **Test connection** method, its nonsecret parameters, and its success reply on a known-good and a known-failing test connection. Check the configured operation before enabling it across the site. A saved REST connection can issue an HTTP POST. [REST connector configuration and test behavior](https://help.qlik.com/en-US/connectors/Subsystems/REST_connector_help/Content/Connectors_REST/Create-REST-connection/Create-REST-connection.htm)
 
+### Pilot one saved REST connection
+
+1. Open Chrome DevTools **Network** before opening the monitoring app so the app's WebSocket appears in the log. In the app's **Data load editor**, open the edit dialog for a saved REST connection with a known read-only **GET**. Click **Test Connection**. You can close the dialog without saving.
+2. To identify the connector's reply, use Chrome DevTools **Network** → **WS** → the app socket → **Messages** during the test. Find the `SendGenericCommandToCustomConnector` call for `JsonRequest` and `testConnection`, then match its request ID to the reply. Use the success indicator within `result.qResult`. Keep connection strings, headers, tokens and raw traffic out of the profile. [Qlik community example of the REST test method](https://community.qlik.com/discussion/comment/2152207) · [Engine connector command](https://help.qlik.com/en-US/sense-developer/November2025/Subsystems/EngineJSONAPI/Content/service-doc-sendgenericcommandtocustomconnector.htm)
+3. In the profile below, use the saved connection's `ConnectionId` and exact `Type` from the checker CSV. Use `parameters: []` only if the installed connector accepts the saved connection name with no additional parameters. In Chrome, choose **Filter and connector profiles**, load the JSON file, filter to that connection, and click **Check connections**. A matching success value produces `CONNECTOR_OK`.
+4. After verifying the success rule on a known-good and known-failing connection, add one profile entry for each approved read-only connection with the same connector contract. Use its own `ConnectionId` for each entry.
+
 For a provider whose confirmed `qResult` contains the JSON object `{"success":true}`, a profile would look like this. The success field and value below illustrate the file format. Substitute the actual contract for your connector and the QRS ID from the inventory.
 
 ```json
@@ -83,6 +90,19 @@ For a provider whose confirmed `qResult` contains the JSON object `{"success":tr
 
 Pass the file with `-ProfilePath .\profiles.json`. The checker supplies the matched Engine connection name in `qAppendConnection`. It checks the selected top-level JSON field and its value type. For a provider with a plain-text success reply, omit `successField` and set `successValue` to the exact success text. A response with a different value is reported as `CHECK_NOT_CONFIRMED`. Providers that require a different command or fresh interactive sign-in need a dedicated check.
 
+To reuse a working single-entry `rest-pilot.json`, copy the CSV rows for the read-only REST connections you want to test into `approved-rest.csv`, keeping the header. Use this when those connections share the pilot's method, parameters and success reply. Run the following in PowerShell 7, then load `rest-profiles.json` in the extension or pass it to the script.
+
+```powershell
+$pilot = @(Get-Content .\rest-pilot.json -Raw | ConvertFrom-Json -AsHashtable)[0]
+$profiles = @(foreach ($row in (Import-Csv .\approved-rest.csv)) {
+    if ($row.Type -ne $pilot.provider) { throw "Unexpected provider for $($row.ConnectionId)" }
+    $entry = [ordered]@{} + $pilot
+    $entry['connectionId'] = ([guid]$row.ConnectionId).ToString()
+    $entry
+})
+ConvertTo-Json -InputObject $profiles -Depth 8 | Set-Content .\rest-profiles.json -Encoding utf8
+```
+
 ## Interpreting the CSV
 
 | Status | What it tells you |
@@ -93,6 +113,11 @@ Pass the file with `-ProfilePath .\profiles.json`. The checker supplies the matc
 | `ACCESS_DENIED` / `PROBE_ERROR` / `CHECK_NOT_CONFIRMED` | Inspect the QIX code, node and UTC time in the Engine or connector logs. Check source credentials, catalog permissions and the driver on that node. |
 | `TIMEOUT` / `SESSION_ERROR` / `CONTEXT_ERROR` | The client deadline expired, the WebSocket failed, or the checker could not establish the app context. A failed app context can affect many rows at once. |
 | `NEEDS_PROBE` / `INVENTORY_ONLY` | The connection was inventoried. An active check is still needed. |
+
+When many rows report **OpenDoc failed**, the checker recorded one app setup failure for the affected connections. Their source probes did not run. The WebSocket handshake completed before this step. In the Chrome panel, expand **Filter and connector profiles** and retry with one known folder while resolving the app error.
+
+- **1002 or 1009** means the app is already open, possibly in another data-loading mode. Both checkers request the active document and verify its app GUID before using the handle. If they cannot confirm the app, close its tabs and retry. In Chrome, launch the checker from the signed-in Hub at the same prefix and enter the GUID. [Qlik app-open errors](https://help.qlik.com/en-US/sense-admin/May2026/Subsystems/DeployAdministerQSE/Content/Sense_DeployAdminister/QSEoW/Administer_QSEoW/Troubleshooting_QSEoW/ServerLogTroubleshoot-Engine-Open-App.htm) · [GetActiveDoc](https://help.qlik.com/en-US/sense-developer/November2025/Subsystems/EngineJSONAPI/Content/service-global-getactivedoc.htm) · [Enterprise app GUID in the layout](https://help.qlik.com/en-US/sense-developer/May2026/Subsystems/NetSDKAPIref/Content/Qlik.Engine.INxAppLayout.FileName.htm)
+- **1003** means Qlik could not find the app. Use the GUID immediately after `/sense/app/` on this site. For an access-denied code at `OpenDoc`, verify the same user can open that app normally. For a denial one step later at `GetConnections`, verify the user's reload permission on that app. [QIX error codes](https://qlik.dev/apis/json-rpc/qix/errors/) · [GetConnections access control](https://help.qlik.com/en-US/sense-developer/November2025/Subsystems/EngineJSONAPI/Content/service-doc-getconnections.htm)
 
 The sweep runs serially. The default per-call deadline is 30 seconds (`-TimeoutSec`). After a transport failure it opens a fresh session for the next eligible connection. The report includes UTC time, target, QRS ID, name, type, owner, method, elapsed probe time and numeric QIX error where available. Connection strings, credentials, file names, database names and raw provider replies are excluded.
 

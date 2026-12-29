@@ -185,6 +185,31 @@ function Invoke-Qix($Context, [int] $Handle, [string] $Method, [hashtable] $Argu
     } finally { $deadline.Dispose() }
 }
 
+function Open-MonitoringApp($Context) {
+    try {
+        $opened = Invoke-Qix $Context -1 'OpenDoc' @{ qDocName = $AppId.ToString(); qNoData = $true }
+        $handle = [int]$opened.qReturn.qHandle
+        if ($handle -le 0) { throw [IO.InvalidDataException]::new('Missing document handle.') }
+        return $handle
+    } catch {
+        $openFailure = $_.Exception.GetBaseException()
+        if ($openFailure.Data['QixCode'] -notin 1002,1009) { throw }
+        # A socket can share an existing Engine session. Confirm which app is already open.
+        try {
+            $active = Invoke-Qix $Context -1 'GetActiveDoc' @{}
+            $handle = [int]$active.qReturn.qHandle
+            if ($handle -gt 0) {
+                $layout = Invoke-Qix $Context $handle 'GetAppLayout' @{}
+                $activeId = ([string]$layout.qLayout.qFileName).Trim('{}')
+                if ($activeId -eq $AppId.ToString()) { return $handle }
+            }
+        } catch {
+            # Keep the initial OpenDoc code when there is no usable active document.
+        }
+        throw $openFailure
+    }
+}
+
 function Open-EngineContext([uri] $Address) {
     $socket = [Net.WebSockets.ClientWebSocket]::new()
     $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($TimeoutSec))
@@ -201,9 +226,7 @@ function Open-EngineContext([uri] $Address) {
         [void]$socket.ConnectAsync($Address, $deadline.Token).GetAwaiter().GetResult()
         $context = @{ Socket = $socket; Sequence = 0; Handle = 0; ById = @{}; NameCounts = @{} }
         $stage = 'OpenDoc'
-        $opened = Invoke-Qix $context -1 'OpenDoc' @{ qDocName = $AppId.ToString(); qNoData = $true }
-        $context.Handle = [int]$opened.qReturn.qHandle
-        if ($context.Handle -le 0) { throw [IO.InvalidDataException]::new('Missing document handle.') }
+        $context.Handle = Open-MonitoringApp $context
         $stage = 'GetConnections'
         $visible = Invoke-Qix $context $context.Handle 'GetConnections' @{}
         if ($visible.qConnections -isnot [array]) { throw [IO.InvalidDataException]::new('Missing Engine connection list.') }
@@ -251,14 +274,31 @@ function Test-OneConnection($Connection, $Route) {
     $row.Probe = Get-ProbeMethod $Connection $profile
     if (!$row.Probe) {
         $row.Status = 'NEEDS_PROBE'
-        $row.Detail = if ($Connection.Name -eq 'AttachedFiles') { 'Attachment access depends on the consuming app.' } else { 'Configure a connector-specific read-only check.' }
+        $row.Detail = if ($Connection.Type -in 'QvRestConnector','QvRestConnector.exe') {
+            'REST Test Connection requires a profile for this saved connection. Verify one read-only GET in the Data load editor.'
+        } elseif ($Connection.Name -eq 'AttachedFiles' -and $Connection.Type -eq 'folder') {
+            'Attachment access depends on the consuming app.'
+        } else { 'Configure a connector-specific read-only check.' }
         return $row
     }
     if (!$Route.Context -and !$Route.Blocked) {
         try { $Route.Context = Open-EngineContext $Route.Address } catch {
             $cause = $_.Exception.GetBaseException()
-            $Route.Blocked = '{0} failed ({1}). Check the target, TLS, identity and app permissions.' -f $cause.Data['QixStage'],$cause.GetType().Name
+            $stage = $cause.Data['QixStage']
             $Route.SetupCode = $cause.Data['QixCode']
+            $reason = if ($null -ne $Route.SetupCode) { 'QIX {0}' -f $Route.SetupCode } else { $cause.GetType().Name }
+            $hint = if ($stage -eq 'OpenDoc' -and $Route.SetupCode -in 1002,1009) {
+                'Qlik reports the app is already open. Close its tabs and retry with the monitoring app GUID.'
+            } elseif ($stage -eq 'OpenDoc' -and $Route.SetupCode -eq 1003) {
+                'Qlik could not find the app. Use the GUID immediately after /sense/app/ on this site.'
+            } elseif ($stage -eq 'OpenDoc' -and $Route.SetupCode -in 5,403,4000) {
+                'Verify the monitoring identity can open this app on this site.'
+            } elseif ($stage -eq 'GetConnections' -and $Route.SetupCode -in 5,403,4000) {
+                'Verify the monitoring identity has reload permission on this app.'
+            } elseif ($stage -eq 'WebSocket handshake') {
+                'Check the target WebSocket route, TLS and authentication.'
+            } else { 'Check the Engine log at the UTC time in the CSV.' }
+            $Route.Blocked = '{0} failed ({1}). {2}' -f $stage,$reason,$hint
         }
     }
     if ($Route.Blocked) {

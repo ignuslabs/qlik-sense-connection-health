@@ -73,7 +73,11 @@
           if (result !== undefined) finish(resolve, result);
         } catch (error) { finish(reject, error); }
       }
-      function onLost() { finish(reject, new CheckError('The Engine WebSocket closed or could not connect.')); }
+      function onLost(event) {
+        const message = event.type === 'close' ? 'The Engine WebSocket closed (code ' + event.code + ').'
+          : 'Chrome reported a WebSocket error.';
+        finish(reject, new CheckError(message));
+      }
       function onAbort() { finish(reject, new DOMException('Canceled.', 'AbortError')); }
       if (signal.aborted) { onAbort(); return; }
       socket.addEventListener(eventName, onEvent);
@@ -82,6 +86,29 @@
       signal.addEventListener('abort', onAbort);
       try { if (send) send(); } catch (error) { finish(reject, error); }
     });
+  }
+
+  function documentHandle(result) {
+    const handle = result.qReturn?.qHandle;
+    if (!Number.isInteger(handle) || handle <= 0) throw new CheckError('The Engine returned no document handle.');
+    return handle;
+  }
+
+  async function openMonitoringApp(call, appId, signal) {
+    try {
+      return documentHandle(await call(-1, 'OpenDoc', {qDocName: appId, qNoData: true}));
+    } catch (error) {
+      if (!(error instanceof QixError) || ![1002, 1009].includes(error.code)) throw error;
+      // A second socket can share the app tab's Engine session. Verify the active app before using it.
+      try {
+        const handle = documentHandle(await call(-1, 'GetActiveDoc', {}));
+        const {qLayout} = await call(handle, 'GetAppLayout', {});
+        if (idKey(qLayout?.qFileName) === idKey(appId)) return handle;
+      } catch {
+        signal.throwIfAborted();
+      }
+      throw error;
+    }
   }
 
   async function openEngine(appId, signal) {
@@ -104,9 +131,7 @@
     try {
       await waitForSocket(socket, 'open', signal, () => true);
       stage = 'OpenDoc';
-      const opened = await call(-1, stage, {qDocName: appId, qNoData: true});
-      const handle = opened.qReturn?.qHandle;
-      if (!Number.isInteger(handle) || handle <= 0) throw new CheckError('Missing document handle.');
+      const handle = await openMonitoringApp(call, appId, signal);
       stage = 'GetConnections';
       const {qConnections} = await call(handle, stage, {});
       if (!Array.isArray(qConnections)) throw new CheckError('Missing Engine connection list.');
@@ -158,6 +183,30 @@
   }
   function outcome(Status, Detail, QixCode = '') { return {Status, Detail, QixCode}; }
 
+  function contextFailure(error) {
+    const stage = error.stage || 'WebSocket handshake';
+    const code = error instanceof QixError ? error.code : '';
+    let hint;
+    if (stage === 'OpenDoc' && [1002, 1009].includes(code)) {
+      hint = 'Qlik reports the app is already open. Close its tabs and retry from the Hub with the monitoring app GUID.';
+    } else if (stage === 'OpenDoc' && code === 1003) {
+      hint = 'Qlik could not find the app. Use the GUID immediately after /sense/app/ on this site.';
+    } else if (stage === 'OpenDoc' && [5, 403, 4000].includes(code)) {
+      hint = 'Qlik denied access. Open the monitoring app from the Hub with the same account to verify access.';
+    } else if (stage === 'GetConnections' && [5, 403, 4000].includes(code)) {
+      hint = 'Verify the signed-in account has reload permission on the monitoring app.';
+    } else if (error.name === 'TimeoutError') {
+      hint = 'The Engine did not reply within ' + (timeoutMs / 1000) + ' seconds.';
+    } else if (stage === 'WebSocket handshake') {
+      hint = 'Check the Engine WebSocket route through this virtual proxy.';
+    } else if (error instanceof CheckError && !(error instanceof QixError)) {
+      hint = error.message;
+    } else {
+      hint = 'Check the Engine log at the UTC time in the CSV.';
+    }
+    return outcome('CONTEXT_ERROR', stage + ' failed' + (code === '' ? '' : ' (QIX ' + code + ')') + '. ' + hint, code);
+  }
+
   async function probe(engine, item, method, profile) {
     const match = engine.byId.get(idKey(item.engineId)) || engine.byId.get(idKey(item.id));
     if (!match) return outcome('NO_ENGINE_MATCH', 'No matching Engine connection ID for this app and identity.');
@@ -204,13 +253,18 @@
           const profile = profiles.get(idKey(item.id));
           row.Probe = methodFor(item, profile);
           if (!row.Probe) {
-            state = outcome('NEEDS_PROBE', 'Requires an app-specific or connector-specific check.');
+            let detail = 'Requires a connector-specific check.';
+            if (/^QvRestConnector(?:\.exe)?$/i.test(item.type)) {
+              detail = 'REST Test Connection requires a profile for this saved connection. Verify one read-only GET in the Data load editor.';
+            } else if (item.type.toLowerCase() === 'folder' && item.name.toLowerCase() === 'attachedfiles') {
+              detail = 'Check attachments from the app that owns them.';
+            }
+            state = outcome('NEEDS_PROBE', detail);
           } else {
             if (!engine && !blocked) {
               try { engine = await openEngine(appId, signal); } catch (error) {
                 signal.throwIfAborted();
-                blocked = outcome('CONTEXT_ERROR', (error.stage || 'WebSocket handshake') +
-                  ' failed. Check the app ID, permissions and proxy WebSocket route.', error instanceof QixError ? error.code : '');
+                blocked = contextFailure(error);
               }
             }
             if (blocked) state = blocked;
@@ -310,17 +364,33 @@
       const contains = filter.value.trim().toLowerCase();
       const items = (await fetchInventory(signal)).filter(item => item.name.toLowerCase().includes(contains));
       if (!items.length) throw new CheckError('No visible connections matched. Check the filter and your Qlik account permissions.');
-      const update = () => { status.textContent = 'Checked ' + rows.length + ' of ' + items.length + ' connections.'; };
+      const update = () => { status.textContent = 'Processed ' + rows.length + ' of ' + items.length + ' connections.'; };
       update();
       await checkConnections(items, active ? appId : '', profiles, signal, row => { rows.push(row); update(); });
-      status.textContent = (active ? 'Checked ' : 'Inventoried ') + rows.length + ' connections.';
+      status.textContent = (active ? 'Results for ' : 'Inventoried ') + rows.length + ' connections.';
     } catch (error) {
       status.textContent = signal.aborted ? 'Canceled after ' + rows.length + ' completed connections.'
         : (error instanceof CheckError ? error.message : 'The check could not finish. Reopen the checker from your signed-in Qlik tab.');
     } finally {
-      const counts = new Map();
-      for (const row of rows) counts.set(row.Status, (counts.get(row.Status) || 0) + 1);
-      for (const [name, count] of counts) add(summary, 'li', name + ' · ' + count);
+      const groups = new Map();
+      for (const row of rows) {
+        if (!groups.has(row.Status)) groups.set(row.Status, []);
+        groups.get(row.Status).push(row);
+      }
+      for (const [name, group] of groups) {
+        const line = add(summary, 'li', name + ' · ' + group.length);
+        if (name === 'CONTEXT_ERROR') {
+          for (const detail of new Set(group.map(row => row.Detail))) add(line, 'div', detail);
+        } else if (name === 'NEEDS_PROBE') {
+          const types = new Map();
+          for (const row of group) {
+            const type = row.Type.toLowerCase() === 'folder' && row.Name.toLowerCase() === 'attachedfiles'
+              ? row.Type + ' (AttachedFiles)' : row.Type;
+            types.set(type, (types.get(type) || 0) + 1);
+          }
+          add(line, 'div', Array.from(types, ([type, count]) => type + ' (' + count + ')').join(', '));
+        }
+      }
       for (const input of [live, inventoryButton, app, filter, profileFile]) input.disabled = false;
       download.disabled = !rows.length;
       cancel.hidden = true;
